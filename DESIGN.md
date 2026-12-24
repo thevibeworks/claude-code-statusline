@@ -7,9 +7,18 @@ change breaks a rule, the rule wins or the rule changes here first.
 
 ```
 line 1   where · what · how much is left           (always)
-row 2    the pin  |  where it went                 (top notice left, ledgers right)
+row 2    the pin  |  where it went                 (a `!` fact line 1 lacks; ledgers opt-in)
 row 3    the flash: that notice in full, fading    (~90 s after it first appears)
 ```
+
+**The default frame is line 1.** A row has to earn its height: in auto
+the pin is a `!` notice — a wall between here and a reset — whose number
+line 1 does not already print (`5h caps ~05:18`, `7d dry ~Tue 22:00`;
+never `5h capped · back ~04:00` beside `5h[cap@04:00]`). The `+` and `-`
+voices are `--advisor always`; the ledgers are `--week auto|always`, off
+by default. Measured before this rule: a pin in 454 of 458 renders,
+mostly `+` advice re-printing the `fb` and `7d` numbers line 1 already
+shows.
 
 Row 2 mirrors line 1: advice left, evidence right, the gap absorbs the
 width, the right edge is line 1's edge (never `COLUMNS`). The pinned
@@ -18,10 +27,28 @@ rightmost joint (`;` a voice, `·` a clause, `,` a sub-fact) so it gives
 up as little as possible; under 16 columns it drops to its own row and
 the rows hang as a block: the
 widest meets line 1's edge, the rest share its left edge. A lone row is
-the block. Line 1 must fit: Claude Code truncates or wraps a wider row
-and every anchor beneath it goes wrong. Degrade in value order before
-overflowing — trace URL → `[cctrace]` OSC 8 link, then the path/stats
-gap → 1. Quiet is a row that does not exist.
+the block. Quiet is a row that does not exist.
+
+**Line 1 fits `COLUMNS - 4`** (Claude Code's own margin; it cuts a wider
+row with an ellipsis from the right, where the quota lives, and every
+anchor beneath it goes wrong). The width is `COLUMNS` first — Claude Code
+passes it on every run and keeps it current across resizes — then the
+tty, then `tput`. Line 1 gives things up in value order, one step at a
+time and only while it is still too wide:
+
+```
+trace URL -> [cctrace]   +A/-D   [200k]   MAX in [MAX|@tag]   +N flash tokens
+-> the trace chip   -> the path block, cut with … (gone under 6 columns)
+-> time   -> cost   -> the account chip
+```
+
+Never dropped: the model and its bar, `fb`, `5h`, `7d`, and the pressure
+badges beside them (cache, effort, extra). Below that set (about 50
+columns) the frame overflows rather than cut a reading in half. Width is
+display columns, not characters: CJK and emoji count two, and where a
+terminal may draw a character either way the count errs wide.
+`--order` is position, never survival: activity listed first still goes
+first.
 
 Claude Code trims each row it renders (`.trim()` per line, 2.1.234), so
 a block's padding rides behind a zero-width `\e[0m`: not whitespace, so
@@ -45,6 +72,10 @@ identity ───────────────────────�
   account's numbers. Left is neutral; pressure lives right.
 - One badge per fact. A number that already sits on line 1 is not repeated
   in a row below.
+- A tag names the exception, never the rule. Every family runs a 1M
+  window, so the model carries no window tag; `[200k]` appears only when a
+  session runs below its family's default (Fable with
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`).
 
 ## Color: three lanes
 
@@ -60,8 +91,12 @@ importance.
 
 ## Time: freeze-safe
 
-Claude Code re-renders only on activity. A relative time rots in a frozen
-frame; a wall-clock time stays true.
+Claude Code re-renders on activity and at a few instants it knows ahead of
+time — a rate-limit `resets_at`, a warm prompt cache's `expires_at`
+(2.1.337) — never on a clock unless `statusLine.refreshInterval` asks.
+Between those a frame can sit for hours. A relative time rots in it; a
+wall-clock time stays true. The expiry render is also the one frame where
+a dead cache's cost is knowable before it is paid: `≡cold 419k`.
 
 ```
 @14:30            reset inside 24h — wall clock
@@ -79,7 +114,7 @@ reverse video: `+9` context, `-27` after compaction, `+.37` cost, `+2`
 quota climb. Drops in quota (a reset) stay silent — the low number is its
 own signal.
 
-## The ledgers (row 2)
+## The ledgers (row 2, `--week auto|always`)
 
 ```
 5h ▄▄▮▯▯ 0.6x @04:00  7d ▅▂▃ ▄▅▁▄▅ ▄▄▂▃▂ ▮▯▯...▯(x14) 0.7x @Wed 09:00
@@ -158,7 +193,14 @@ rank  voice  scope  key  hl  short  long
   whole line (row 3, `--check`, `--week`).
 
 The pin stays while its condition holds. The flash fades. `--notice off`
-keeps row 3 quiet; `--advisor off` silences both.
+keeps row 3 quiet; `--advisor off` silences both. In auto the engine runs
+only the readers that can speak `!`, keeps only `!` records, and drops a
+record whose **hl** line 1 already prints — the hl is the fact a row is
+for. A pressure record's short form therefore carries its own number: the
+steering notice under a projected model wall pins `fb caps ~Mon 14:00 ·
+go op`, not `fb 91% vs 7d 55%` (both of which line 1 shows). A cache miss
+with a known cause takes the flash slot the same way: `! cache miss 419k
+· messages rewritten`, while the badge holds the miss.
 
 What the readers know, beyond the badges:
 
@@ -171,6 +213,16 @@ lower priority · 47% of 7d left
                          the bypass is active; the weekly pool is now the budget
 5h caps ~05:18           this sitting hits the wall before its reset
 7d dry ~Thu 09:00        the learned weekday forecast, not a straight line
+7d dry ~Thu 09:00 · limit reset
+                         a limit-reset grant is alive at that wall: the
+                         stop is not a stop (`then a limit reset clears it
+                         (1 left, until Tue 20:59)` in the long form)
+7d capped · limit reset clears it
+                         the week is spent and a grant can clear it now
+reset expires ~Tue 20:59 a limit reset ends unused inside 48h (red inside
+                         12h, and then it outranks a 5h cap: the cap lifts,
+                         the grant does not come back). Long form names what
+                         it would hand back and where to spend it
 7d rebased 53%→12%       utilization fell INSIDE one window: a plan change or
                          an out-of-band reset moved the denominator, and the
                          ledger below still draws the old period
@@ -214,23 +266,23 @@ using the same denominator the long form would.
 
 ## Requests
 
-The API is asked for what the protocol does not hand us, and no more.
+None. The best request is the one we never make.
 
-- Claude Code passes `rate_limits` (5h/7d) on every render → merged into
-  the badges immediately; logged as `source:"stdin"` samples when the pair
-  changes (≥60 s apart) and is not behind the cache in the same window
-  (they are per session; an idle session reports stale numbers) — free
-  history for the ledgers and the forecast. The 5h ledger walks samples as
-  a monotone envelope: a dip is stale, never a refund.
-- `/api/oauth/usage` (scoped weekly `fb`, extra usage): adaptive TTL by 5h
-  heat (300→30 s) with a 120 s floor whenever stdin already carries 5h/7d.
-  A capped 5h window never freezes this cache: lower-priority requests still
-  move 7d and scoped counters, so API-only fields keep the finite 120 s TTL.
-- Profile: 24 h. Prepaid: 5 min. All caches shared per account under
-  `~/.claude/statusline/[accounts/<tag>/]` — one fetch serves every
-  session, container, and ccpace (`docs/api/state-dir.md`).
-- Failure: `usage.err` cooldown, 120 s doubling to 600 s, `Retry-After`
-  wins; render the last cache with `!429` / `!net`, never blank.
+- Claude Code passes `rate_limits` (5h/7d) on every render. They are news only
+  when the session's API time has moved since its last render; otherwise an
+  idle session is repeating itself. News wins outright, a fall included, and
+  is published to `usage.cache` for every session, container and ccpace. A
+  repeat may raise a number, never lower it. Changed pairs are logged as
+  `source:"stdin"` samples (>=60 s apart).
+- Per-model limits, extra usage and limit resets come from the reading Claude
+  Code keeps in `.claude.json` when someone runs `/usage`. One background pass
+  a minute per account adopts it; a render never opens that file. Grants are
+  read, never redeemed.
+- Identity and plan come from the login on disk.
+- Age is shown, not hidden: `~2h` past 30 minutes. No projection is built on a
+  per-model number older than an hour. A window that has ended reads empty.
+- Locks guard local work only. The worst a lost one can cost is doing the same
+  work twice.
 
 ## Words
 

@@ -27,7 +27,10 @@ the deep-dive version of what the advisor row says in one sentence.
    environment, that names the current account.
 3. Staleness: trust `fetched_at` (epoch seconds) in usage.cache.
    Older than ~1h means no active session feeds that account — say the
-   numbers are stale instead of presenting them as now.
+   numbers are stale instead of presenting them as now. `limits[]` and
+   `extra_usage` have their own clock, `detail_at`: they move only when
+   someone runs `/usage` in Claude Code. If the answer depends on them and
+   `detail_at` is old, ask the user to run `/usage`; never call the API.
 4. These files hold account PII (email, uuid, org). Quote numbers and
    reset times to the user; do not echo emails/uuids unless asked.
 

@@ -1,68 +1,34 @@
-# `/api/oauth/usage` — HTTP contract
+# The usage reading — payload contract
 
-The endpoint this statusline polls for 5h / 7d / per-model quota. This file
-documents the observed wire contract so parser changes can be checked against
-ground truth instead of guesswork.
+What Claude Code records about the account's plan limits, field by field.
+**Nothing in this repo requests it.** Claude Code calls
+`GET https://api.anthropic.com/api/oauth/usage` for its own `/usage` screen and
+keeps the answer in its state file (`~/.claude.json`, or
+`$CLAUDE_CONFIG_DIR/.claude.json`):
 
-- Synced with: **Claude Code v2.1.207** (captured 2026-07-13 via a local
-  mitm reverse proxy in front of the official CLI; first captured against
-  v2.1.201 on 2026-07-06 — no schema change between the two)
-- All credentials, org IDs, and request IDs below are redacted or fabricated.
-- Fields marked *reserved* were observed only as `null`; names are as sent by
-  the server.
-
-## Request
-
-```
-GET https://api.anthropic.com/api/oauth/usage
+```json
+"cachedUsageUtilization": {
+  "fetchedAtMs": 1798000000000,
+  "accountUuid": "<uuid>",
+  "utilization": { "...": "the payload below" }
+}
 ```
 
-Headers as sent by claude-cli v2.1.207:
+- Seen in Claude Code 2.1.357 (2026-12-23), after `claude -p "/usage"`. It is
+  undocumented: treat a missing or reshaped key as "not reported".
+- Check `accountUuid` against the signed-in account before using it. A runner
+  can mount one account's credentials over a home other accounts share.
+- `utilization_precise` and `percent_precise` ride beside the integers.
 
-| Header | Value | Notes |
-|--------|-------|-------|
-| `Authorization` | `Bearer <oauth access token>` | The `claudeAiOauth.accessToken` from Claude Code credentials |
-| `anthropic-beta` | `oauth-2025-04-20` | |
-| `Accept` | `application/json, text/plain, */*` | |
-| `Accept-Encoding` | `identity` | |
-| `Content-Type` | `application/json` | sent even though the GET has no body |
-| `User-Agent` | `claude-cli/<version> (external, cli)` | see below |
+Until v0.42 the statusline called this endpoint itself with Claude Code's token
+and User-Agent. Do not bring that back. Anthropic
+[does not permit](https://code.claude.com/docs/en/legal-and-compliance)
+third-party tools to route requests through plan credentials, or
+[to misrepresent their identity](https://support.claude.com/en/articles/13189465-log-in-to-your-claude-account)
+to its servers, and the polling spent the rate limit that Claude Code's own
+`/usage` needs.
 
-No query parameters. No request body.
-
-### The CLI itself calls this twice per launch
-
-One `claude` v2.1.201 session was observed issuing **two** usage requests on
-boot, from two distinct internal clients:
-
-```
-user-agent: claude-cli/2.1.201 (external, cli)   + anthropic-beta: oauth-2025-04-20
-user-agent: claude-code/2.1.201
-```
-
-Both received 200 with identical schema. This matters for rate-limit math:
-launching N Claude Code instances produces 2N usage requests from the CLIs
-alone before any statusline fetch happens. The statusline mirrors the first
-form exactly (`claude-cli/<version> (external, cli)` plus the header set
-above, version taken from the running CLI's stdin payload) and adds at most
-one request per account per TTL window (shared cache + atomic lock, see
-below).
-
-### Transport note: mitm proxies
-
-When the CLI runs behind a TLS-inspecting proxy it trusts (cctrace, corporate
-inspection), the proxy's CA typically arrives via `NODE_EXTRA_CA_CERTS` —
-which only Node honors, *in addition to* the system store. Non-Node tooling
-that replays this request (curl, python, go) inherits `HTTPS_PROXY` but not
-the trust, and fails instantly with an SSL verification error (curl exit 60,
-`http_code` 000). curl has no additive flag: build a combined bundle
-(system CAs + the extra cert) and pass it with `--cacert`. This statusline
-does that automatically (`curl_ca_bundle` in `statusline.sh`).
-
-## Response — 200
-
-`Content-Type: application/json`. Notable response headers:
-`anthropic-organization-id: <org uuid>` (redacted), `request-id: req_...`.
+## The payload
 
 ```json
 {
@@ -189,24 +155,52 @@ as a fallback for cached data.
 depend on them; listed so a future non-null appearance is recognized as a
 contract change.
 
-## Response — 429 (rate limited)
+## Sections that are usually null
 
-Not present in the proxy capture (the CLI wasn't throttled that run), but
-observed regularly by this statusline's own fetches when several instances
-run: plain 429 with a `Retry-After: <seconds>` header (value `300` observed).
+claude.ai's Settings > Usage page reads the same serializer, and some sections
+are filled only when the client asks. In the one Claude Code reading checked
+(2.1.357) they were null. A null or absent section means "not reported", never
+"none".
 
-Client obligations, as implemented here:
+| Section | Contents |
+|---------|----------|
+| `cedar_ember` | limit-reset grants, below |
+| `pace` | `{state, notice, runs_out_at}`: claude.ai's own projection |
+| `maple_sundial` | a dollar credit with `limit_dollars`, `daily_limit_dollars`, `ends_at`, `state` |
 
-- Serve the cached response while throttled; never retry inside the
-  `Retry-After` window.
-- Escalate the retry gap on consecutive failures (this repo: 120s → 240s →
-  480s → 600s cap, `Retry-After` wins when longer).
-- Coordinate across processes: one shared cache + one atomic lock per
-  account dir, so N concurrent statusline renders produce at most one fetch.
+### `cedar_ember` — limit-reset grants
 
-## Related endpoints used by this statusline (not in this capture)
+```json
+{
+  "eligible": true, "ineligible_reason": null, "at_limit": false,
+  "exhausted": [], "next_grant_id": "<id>",
+  "weekly_resets_at": "<iso>", "cooldown_until": null, "paused_held": false,
+  "event_props": { "surface": "...", "tier": "...", "tenure_bucket": "..." },
+  "grants": [{
+    "id": "<id>", "label": "Free limit reset", "type": "full",
+    "resets_total": 1, "resets_left": 1,
+    "starts_at": "<iso>", "ends_at": "<iso>",
+    "clears": ["five_hour", "seven_day", "seven_day_overage_included"],
+    "percent_used": {"five_hour": 0, "seven_day": 24, "seven_day_overage_included": 13},
+    "paused": false, "usable_now": true, "use_requires_limit": false,
+    "blocking": [], "arm": null, "unavailable_reason": null,
+    "gives_back_weekly": false
+  }]
+}
+```
 
-| Endpoint | Purpose |
-|----------|---------|
-| `GET /api/oauth/profile` | account display name, org UUID, tier |
-| `GET /api/oauth/organizations/<org_uuid>/prepaid/credits` | prepaid balance for the extra-usage badge (requires `x-organization-uuid` header) |
+- A grant is spendable while `resets_left > 0`, `starts_at <= now < ends_at`
+  and it is not `paused`. At `ends_at` it is gone, used or not.
+- `clears` names the sections a reset zeroes. `seven_day` is the account
+  pool. `seven_day_overage_included` matched the model-scoped weekly limit
+  (13 vs Fable's 12.8), so this repo draws it under that model's name. That
+  is inferred from one capture.
+- `percent_used` is what spending the grant now would hand back, per section.
+- `usable_now` is the server's verdict. `cooldown_until` is account-wide, so
+  spending one grant may lock the others for a while. The capture had it
+  null, so its length is unknown.
+- In the capture, model-launch grants cleared `five_hour` and the scoped pool
+  only, with `gives_back_weekly: true`. That flag probably means the scoped
+  pool's share of `seven_day` comes back too. Unverified.
+- Redeeming a grant is a separate call the capture does not contain. This
+  repo never makes it.

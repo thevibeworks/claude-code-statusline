@@ -1,16 +1,15 @@
 # Security
 
-This script reads your Claude OAuth access token (from Claude Code's
-credentials file or the macOS Keychain) and sends it to exactly one host:
-`api.anthropic.com` (plus `platform.claude.com` for token refresh). It
-never writes the token to logs or caches, and it has no analytics,
-telemetry, or third-party endpoints. Verify that claim — it's one file:
-grep `curl` in `statusline.sh`.
+This script makes no network request and uses no token. It opens Claude Code's
+credentials file for the account id and plan name, checks that a login is
+there, and never writes the file. It has no analytics, telemetry or endpoints.
+Verify that claim, it's one file: there is no `curl`, `wget` or URL to an API
+in `statusline.sh`, and a test fails if one appears.
 
 ## What to report
 
-- Anything that could leak the OAuth token (into logs, cache files, argv,
-  error messages, or to a non-Anthropic host)
+- Any path by which this script could use, copy or send a token, or make a
+  network request
 - Command injection via statusline stdin (Claude Code feeds it JSON that
   includes untrusted strings like branch names and paths)
 - install.sh integrity issues
@@ -27,8 +26,11 @@ fixed fast, everything else gets triaged honestly.
 
 ## Known trade-offs (not vulnerabilities)
 
-- The token passes to curl via `-H` on argv, which is briefly visible in
-  `ps` on the local machine. An attacker with local process-listing access
-  can already read the credentials file itself.
 - `curl | bash` install is offered for convenience; the paranoid path
   (clone, read, copy) is documented in the README and is four lines.
+- `--debug` keeps a local, owner-only log (1 MiB, one backup). It holds
+  the rendered rows and stdin as JSON for replay, with the session name,
+  `cwd`, the transcript path, `workspace`/`worktree` and any
+  `*_dir`/`*_path`/`url` field masked, and paths under your home written as
+  `~/`. No API response body, and no email, name, account or org id, is
+  written to it.

@@ -108,20 +108,19 @@ JSON
 
 # --- update existing statusLine ---
 
-@test "install: updates existing statusLine command" {
+@test "install: updates an existing statusLine command that is ours" {
     cat > "$CLAUDE_CONFIG_DIR/settings.json" << 'JSON'
 {
   "statusLine": {
     "type": "command",
-    "command": "echo old-statusline",
+    "command": "bash /old/place/statusline.sh",
     "padding": 2
   }
 }
 JSON
     run_install
     result=$(jq -r '.statusLine.command' "$CLAUDE_CONFIG_DIR/settings.json")
-    [[ "$result" == *"statusline.sh"* ]]
-    [[ "$result" != *"old-statusline"* ]]
+    [ "$result" = "bash ~/.claude/statusline.sh" ]
 }
 
 @test "install: preserves existing padding when updating" {
@@ -129,7 +128,7 @@ JSON
 {
   "statusLine": {
     "type": "command",
-    "command": "echo old",
+    "command": "bash ~/.claude/statusline.sh",
     "padding": 3
   }
 }
@@ -170,13 +169,42 @@ JSON
     [[ "$result" == *"statusline.sh --debug --order activity,cost,model,quota,user" ]]
 }
 
-@test "install: a command that is not ours keeps no flags" {
+@test "install: a command that is not ours is left alone, the edit printed" {
     cat > "$CLAUDE_CONFIG_DIR/settings.json" << 'JSON'
 {"statusLine": {"type": "command", "command": "echo hi --not-our-flag"}}
 JSON
-    run_install
-    result=$(jq -r '.statusLine.command' "$CLAUDE_CONFIG_DIR/settings.json")
-    [[ "$result" != *"--not-our-flag"* ]]
+    cp "$CLAUDE_CONFIG_DIR/settings.json" "$TEST_HOME/settings.before"
+    result=$(run_install)
+    cmp "$CLAUDE_CONFIG_DIR/settings.json" "$TEST_HOME/settings.before"
+    [[ "$result" == *"left unchanged"* ]]
+    [[ "$result" == *"is carried over"* ]]          # the edit drops what it had
+    [[ "$result" == *'"command": "bash ~/.claude/statusline.sh"'* ]]
+    # the script itself still lands: only the setting is the user's
+    [ -f "$CLAUDE_CONFIG_DIR/statusline.sh" ]
+}
+
+@test "install: a wrapped statusline command stays byte-identical" {
+    # A fail-soft wrapper around the script, flags inside a quoted -c string.
+    # Cutting the flags out of it by substring wrote back a command with an
+    # unterminated quote: no statusline at all on the next render.
+    jq -n '{model: "opus", statusLine: {type: "command", padding: 0,
+        command: "/bin/sh -c '"'"'w=$HOME/.local/bin/wrap; [ -x \"$w\" ] && exec \"$w\" -- bash ~/.claude/statusline.sh --debug --order activity,cost,model,quota,user; exec bash ~/.claude/statusline.sh --debug --order activity,cost,model,quota,user'"'"'"}}' \
+        > "$CLAUDE_CONFIG_DIR/settings.json"
+    sh -n -c "$(jq -r .statusLine.command "$CLAUDE_CONFIG_DIR/settings.json")"
+    cp "$CLAUDE_CONFIG_DIR/settings.json" "$TEST_HOME/settings.before"
+    rm -f "$TEST_HOME/bin/curl"
+    result=$(STATUSLINE_SRC="$SCRIPT_DIR" run_install)
+    cmp "$CLAUDE_CONFIG_DIR/settings.json" "$TEST_HOME/settings.before"
+    cmp "$SCRIPT_DIR/statusline.sh" "$CLAUDE_CONFIG_DIR/statusline.sh"
+    # it already runs the installed script: no edit to suggest — following
+    # one would drop the wrapper and every flag it passes
+    [[ "$result" == *"already runs ~/.claude/statusline.sh"* ]]
+    [[ "$result" != *'"command":'* ]]
+    # a copy beside it is not the installed script
+    jq -n '{statusLine: {type: "command", command: "/bin/sh -c '"'"'bash ~/.claude/statusline.sh.bak --debug'"'"'"}}' \
+        > "$CLAUDE_CONFIG_DIR/settings.json"
+    result=$(STATUSLINE_SRC="$SCRIPT_DIR" run_install)
+    [[ "$result" == *'"command": "bash ~/.claude/statusline.sh"'* ]]
 }
 
 # --- the skill ships with the script ---

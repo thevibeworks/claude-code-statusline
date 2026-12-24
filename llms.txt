@@ -2,14 +2,15 @@
 
 > One bash file that renders live quota (5h/7d windows with reset times,
 > per-model weekly limits), context pressure, session cost, prompt-cache
-> health, and git activity in Claude Code's statusLine hook — plus a
-> week row (this 5h window as five hour cells, the 7d period as its 5h
-> windows with the future folded to a counted `...▯(✕28)` tail: where the
-> points went), a notice engine that pins the top condition and briefly
-> explains the next (cap projections, expiring-surplus and underuse advice,
-> fleet relief), and a `report` subcommand that ledgers what each closed
-> window expired unused. 491 bats tests, deps are jq + curl, no daemon, no
-> telemetry.
+> health, and git activity in Claude Code's statusLine hook. Line 1 always
+> fits the terminal (chips give way in value order; the readings never
+> do); a second row appears only for a `!` notice line 1 lacks (cap and
+> dry-out projections). Opt-in: an opportunity/budget advisor
+> (`--advisor always`) and a week row (`--week auto|always`: this 5h
+> window as five hour cells, the 7d period as its 5h windows with the
+> future folded to a counted `...▯(✕28)` tail). A `report` subcommand
+> ledgers what each closed window expired unused. 528 bats tests, deps are
+> bash 3.2+ and jq. It makes no network request: no daemon, no telemetry.
 
 Key facts for agents:
 - Everything lives in `statusline.sh` (~6000 lines, plain bash). Install
@@ -20,22 +21,20 @@ Key facts for agents:
   `make status` reports installed-vs-tree drift.
 - State lives under `~/.claude/statusline/` (account-scoped caches) and
   `~/.claude/statusline/sessions/` (per-session state). Never commit these.
-- Quota data: Claude Code hands 5h/7d (`rate_limits`) on stdin every
-  render (merged into the badges, logged as free samples); the API
-  (`GET https://api.anthropic.com/api/oauth/usage`, user's OAuth token) is
-  fetched only for what stdin lacks, on a shared per-account cache. Wire
-  contract in docs/api/oauth-usage.md, re-synced against CLI captures.
+- Quota data is passive. 5h/7d come from `rate_limits` on stdin; per-model
+  limits and extra usage from `cachedUsageUtilization` in `~/.claude.json`,
+  which Claude Code writes when someone runs `/usage`. Never add a call to an
+  Anthropic endpoint or a use of the OAuth token: a test fails if you do.
 - The rules every glyph/row/color follows are one page: DESIGN.md.
 - Tests extract real functions from statusline.sh via an awk whitelist in
   t/helpers.bash — new functions MUST be added there or tests silently skip.
-- `STATUSLINE_NO_FETCH=1` renders from cache/stdin only (tests export it;
-  also for offline use).
+- `STATUSLINE_NO_SYNC=1` skips the background pass (tests export it).
 
 ## Docs
 
 - [README](https://github.com/thevibeworks/claude-code-statusline/blob/main/README.md): signals, themes, configuration flags, install
 - [DESIGN](https://github.com/thevibeworks/claude-code-statusline/blob/main/DESIGN.md): the language — rows, color lanes, glyphs, freeze-safe time, request discipline
-- [Wire contract](https://github.com/thevibeworks/claude-code-statusline/blob/main/docs/api/oauth-usage.md): observed /api/oauth/usage request/response schema, rate-limit obligations
+- [Usage payload](https://github.com/thevibeworks/claude-code-statusline/blob/main/docs/api/oauth-usage.md): the usage reading Claude Code records, field by field
 - [State dir contract](https://github.com/thevibeworks/claude-code-statusline/blob/main/docs/api/state-dir.md): on-disk layout under `~/.claude/statusline/` for external consumers (read-only)
 - [CHANGELOG](https://github.com/thevibeworks/claude-code-statusline/blob/main/CHANGELOG.md): per-release rationale, not just diffs
 - [CONTRIBUTING](https://github.com/thevibeworks/claude-code-statusline/blob/main/CONTRIBUTING.md): test harness rules, style
@@ -45,8 +44,8 @@ Key facts for agents:
 - [statusline.sh](https://github.com/thevibeworks/claude-code-statusline/blob/main/statusline.sh): the entire product
 - [install.sh](https://github.com/thevibeworks/claude-code-statusline/blob/main/install.sh): installer (curl | bash, or STATUSLINE_SRC=<checkout>)
 - [Makefile](https://github.com/thevibeworks/claude-code-statusline/blob/main/Makefile): install / status / diff / uninstall / check
-- [t/statusline.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/statusline.bats): 473 statusline tests
-- [t/install.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/install.bats): 18 installer tests
+- [t/statusline.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/statusline.bats): 509 statusline tests
+- [t/install.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/install.bats): 19 installer tests
 
 ## Optional
 

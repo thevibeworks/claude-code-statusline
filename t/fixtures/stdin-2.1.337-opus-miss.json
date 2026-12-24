@@ -1,0 +1,35 @@
+{
+  "session_id": "00000000-0000-4000-8000-00000000f002",
+  "transcript_path": "/nonexistent/fixture/transcript.jsonl",
+  "cwd": "/work/demo",
+  "prompt_id": "00000000-0000-4000-8000-00000000a002",
+  "effort": {"level": "xhigh"},
+  "session_name": "fixture session",
+  "model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"},
+  "workspace": {"current_dir": "/work/demo", "project_dir": "/work/demo"},
+  "version": "2.1.337",
+  "output_style": {"name": "default"},
+  "cost": {"total_cost_usd": 12.34, "total_duration_ms": 7200000, "total_api_duration_ms": 2400000, "total_lines_added": 210, "total_lines_removed": 58},
+  "context_window": {
+    "total_input_tokens": 419000,
+    "total_output_tokens": 3100,
+    "context_window_size": 1000000,
+    "current_usage": {"input_tokens": 6, "output_tokens": 3100, "cache_creation_input_tokens": 418994, "cache_read_input_tokens": 0},
+    "used_percentage": 42,
+    "remaining_percentage": 58
+  },
+  "prompt_cache": {
+    "warm": true, "caching_observed": true, "ttl": "1h", "expires_at": 1800000000,
+    "requests": 61, "misses": 1, "expected_rebuilds": 0, "hit_ratio": 0.91,
+    "cache_write_tokens": 640000, "miss_recache_tokens": 419000,
+    "last_miss_at": 1799996400,
+    "last_miss_cause": {"causes": ["messages_rewritten"]},
+    "miss_causes": {"messages_rewritten": 1},
+    "recache_tokens_if_cold": 419000
+  },
+  "thinking": {"enabled": true},
+  "rate_limits": {
+    "five_hour": {"used_percentage": 7, "resets_at": 1800000000},
+    "seven_day": {"used_percentage": 71, "resets_at": 1800000000}
+  }
+}

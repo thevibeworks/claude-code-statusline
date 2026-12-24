@@ -1,5 +1,126 @@
 # Changelog
 
+## v0.42.0 — 2026-12-24 — the best request is the one we never make
+
+**The statusline makes no network request any more, and uses no token.** It
+polled `/api/oauth/usage` with Claude Code's login every 30 s to 5 min per
+account, under Claude Code's own User-Agent. In 14 days of traced sessions on
+one machine that was 1,772 of the 1,781 calls to the endpoint and 18 of its 19
+429s: the tool was the traffic. Anthropic also does not permit third-party
+tools to route requests through plan credentials. Everything now comes from
+what Claude Code already has:
+
+- **5h and 7d from stdin**, which Claude Code fills from its last API
+  response. One session's response is published to the shared `usage.cache`, so
+  every session, container and ccpace sees it. An idle session repeats old
+  numbers for hours, so stdin counts as news only when the session's API time
+  has moved. News may lower a window: a weekly reset inside the window shows on
+  the next message instead of never.
+- **Per-model limits (`fb`) and extra usage from Claude Code's own reading**,
+  which it keeps in `~/.claude.json` when someone runs `/usage`. One background
+  pass a minute per account picks it up. Type `/usage` to refresh `fb`.
+- **Account and plan from the login on disk.** The profile request is gone. A
+  shared `.claude.json` that names another account is ignored, and so is a
+  `usage.cache` written under another login.
+
+**An unconfirmed number wears its age.** `7d[34%]~2h` was last seen two hours
+ago. The 5h, the 7d and the per-model limits are dated apart, since whole
+sessions report no 5h. A window that has reset reads empty instead of keeping
+its last number, and no projection is built on a 5h or per-model number older
+than an hour.
+
+**What you lose.** Usage from claude.ai or another machine shows only once
+Claude Code hears about it here. `fb` moves when `/usage` runs, not every two
+minutes. The prepaid balance shows only if Claude Code's reading carries it.
+The `~` in-flight and `!429`/`!auth`/`!net` badges are gone with the requests.
+`STATUSLINE_NO_FETCH` is replaced by `STATUSLINE_NO_SYNC`. Lock files now guard
+local work only; `curl` is needed for the one-line install and nothing else.
+
+`docs/api/state-dir.md` is contract version 3: `five_at`, `seven_at`,
+`detail_at`, `source` and `account_uuid` are new.
+
+**Fixed in the shared store.** Two writers could both see a full log, and the
+second moved the fresh one over the history. An empty or torn `profile.cache` or
+`usage.cache` was never replaced. Signing in as someone else could leave the
+last account's numbers and forecast under the new name. A value in the store
+or on stdin that was not the number it should be could run as shell code.
+
+The rest of this release was written against Claude Code 2.1.337 and a day of
+its real payloads: line 1 fits, and a row has to earn its height.
+
+**A limit reset no longer lapses unseen.** claude.ai hands out limit resets
+with end dates. When Claude Code's reading lists them, a grant ending unused
+inside 48 h pins `! reset expires ~Tue 20:59` on the default row (red inside
+12 h, above a 5h cap). A 7d wall with a grant alive at it says
+`7d dry ~Thu 09:00 · limit reset` instead of `· hard stop`, and a spent week
+with a spendable grant says `7d capped · limit reset clears it`. A grant is
+never redeemed from here. In the one Claude Code reading checked so far
+(2.1.357) the section was empty, so expect this to stay quiet for now.
+
+**Line 1 fits `COLUMNS - 4`.** At the 78 columns most renders ran at,
+line 1 needed 94-96, and Claude Code cut it from the right — the quota
+and account badges. Width now comes from `COLUMNS` first (Claude Code
+passes it every run), the margin is the documented 4, and line 1 gives
+things up in value order until it fits: the trace URL collapses, then
+`+A/-D`, the window tag, the tier inside the account chip, the change
+tokens, the trace chip, then the path block is cut with `…`, then time,
+cost and the account chip. The model and its bar, `fb`, `5h` and `7d`
+are never dropped. `--order` places chips; it does not rank them. Width
+is display columns: a CJK or emoji character in the path counts two, and
+`--alignment center` no longer pads past the budget.
+
+**`[1m]` is gone.** All 471 payloads in a day of logs reported a 1M
+window, so the tag said nothing in four columns. A session running *below* its family's default
+gets `[200k]`.
+
+**The default frame is one line.** A second row appears for a `!` notice
+whose number line 1 does not already show (`5h caps ~05:18`, `7d dry ~Tue
+22:00`). The `+` advice and the budget are `--advisor always`; the week
+ledger is `--week auto|always` and off by default. The steering notice
+under a projected model wall now pins the wall (`fb caps ~Mon 14:00 · go
+op`) instead of two percentages line 1 already prints.
+
+**The data under the ledgers and the forecast.** One torn line in a
+sibling account's `usage.jsonl` stopped every reader at it; the current
+account's forecast was built from 81 of its 2359 rows. Readers now parse
+per line and skip what does not parse, and a torn last line with no
+newline no longer swallows the first row of the next file. A sample with `five_hour: null`
+(every Fable payload on 2.1.337) lands on its own 7d period's 5h grid by
+its timestamp — an echo of the week that just reset is not drawn — and
+stdin logs those 7d-only pairs too. `week.cache` is rebuilt in the background pass, only while the week
+row is on; a render only reads it, so it never
+scans the 48 MB union again. `profile.cache` is now written tmp + rename
+like every other store file.
+
+**Reading what stdin now says.** A null `used_percentage` draws no bar
+(the transcript fallback is for CLIs that send no window size), rewrite
+exposure is sized from `total_input_tokens`, and a cache Claude Code
+reports cold renders `≡cold 419k` — what the next turn re-caches — with
+the miss cause (`messages rewritten`) in the long form. The bar is Claude
+Code's own percentage, which since 2.1.336 counts toward the auto-compact
+window.
+
+**Never write credentials.** The OAuth refresh is deleted: a second refresher
+spends the rotating token Claude Code holds, and that can sign you out. **The store is swept daily**
+of per-session state and orphaned `*.tmp.*` files older than 7 days.
+**`install.sh` rewrites `statusLine.command` only when it is exactly
+`bash <path>/statusline.sh[ args]`**; a wrapper is left alone — it used to
+turn one into an unterminated quote — and the edit is printed only when
+the wrapper does not already run the installed script.
+
+**A render costs 28 external execs, not 108** (the 2.1.337 Fable frame at
+78 columns, counted with a PATH shim; 4 of the 28 are the deadman chip's
+own). One clock per render (bash's builtin strftime), ISO-8601 parsed in
+shell arithmetic, state files written with `printf`, `plain_text` in pure
+bash. `--debug` stays replayable and now adds one exec instead of 36: it
+logs stdin as redacted JSON (session name, paths, workspace masked), paths
+under home as `~/`, and no email, name, account or org
+id. Bash 3.2 (macOS's `/bin/bash`) still runs all of it, one `date` fork
+where 4.2+ reads the builtin clock; the UTC timestamps the shared log is
+keyed on are arithmetic, so no bash version or TZ can shift them.
+
+The test suite no longer touches the live store. 528 bats.
+
 ## v0.41.0 — 2026-09-02 — a session wall is not a weekly wall
 
 Claude Code 2.1.258 can offer `/low-priority` after the 5h session window

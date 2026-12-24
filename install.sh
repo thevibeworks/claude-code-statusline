@@ -79,16 +79,52 @@ DEST_DISPLAY="${DEST/#$HOME/$_tilde}"
 # Keep the flags. A configured statusline usually carries them — `--order`,
 # `--debug`, a width — and an installer that rewrites the whole command
 # silently reverts the user's setup every time they update.
+# But only a command that is exactly ours is rewritten: `bash <path>/
+# statusline.sh` plus flags. Anything else — a wrapper, a quoted path,
+# another script — is the user's. Cutting flags out of a substring turned a
+# `/bin/sh -c '… statusline.sh --debug …'` wrapper into a command with an
+# unterminated quote; such a command is left as it is and the edit printed.
 ARGS=""
+PREV=""
+OURS=1
 if [ -f "$SETTINGS" ]; then
     PREV=$(jq -r '.statusLine.command // ""' "$SETTINGS" 2>/dev/null || echo "")
-    case "$PREV" in
-        *statusline.sh*) ARGS="${PREV#*statusline.sh}" ;;
-    esac
+fi
+ours_re='^bash [^ ]*/statusline\.sh( .*)?$'
+if [ -n "$PREV" ]; then
+    if [[ "$PREV" =~ $ours_re ]]; then
+        ARGS="${BASH_REMATCH[1]}"
+    else
+        OURS=0
+    fi
 fi
 STATUSLINE_CMD="bash ${DEST_DISPLAY}${ARGS}"
 
-if [ ! -f "$SETTINGS" ]; then
+# Does a command we leave alone already run $DEST? Compared word by word —
+# split on blanks, quotes and shell operators — so a wrapper around it counts
+# and `statusline.sh.bak` does not.
+runs_dest() {
+    local w rel="${DEST#"$HOME"}"
+    local -a words
+    read -ra words <<<"$(printf '%s' "$1" | tr "\"';|&()" '       ')"
+    for w in ${words[@]+"${words[@]}"}; do
+        case "$w" in
+        "$DEST" | "$DEST_DISPLAY" | "\$HOME$rel" | "\${HOME}$rel") return 0 ;;
+        esac
+    done
+    return 1
+}
+
+if [ "$OURS" = 0 ] && runs_dest "$PREV"; then
+    info "statusLine.command already runs $DEST_DISPLAY — nothing to change:"
+    info "  $PREV"
+elif [ "$OURS" = 0 ]; then
+    info "statusLine.command is not a plain 'bash …/statusline.sh' call — left unchanged:"
+    info "  $PREV"
+    info "It does not run $DEST_DISPLAY. To run it, replace the command in $SETTINGS"
+    info "(nothing in the current one — flags, wrapper — is carried over):"
+    printf '    "command": "%s"\n' "$STATUSLINE_CMD"
+elif [ ! -f "$SETTINGS" ]; then
     info "Creating $SETTINGS"
     cat > "$SETTINGS" << SETTINGSEOF
 {
@@ -99,6 +135,7 @@ if [ ! -f "$SETTINGS" ]; then
   }
 }
 SETTINGSEOF
+    info "  statusLine.command = $STATUSLINE_CMD"
 else
     if jq -e '.statusLine' "$SETTINGS" >/dev/null 2>&1; then
         info "statusLine already configured — updating command"
@@ -111,8 +148,8 @@ else
           | .type = "command" | .command = $cmd | .padding = (.padding // 0))' \
        "$SETTINGS" > "$tmp" || die "could not update $SETTINGS (invalid JSON?)"
     mv -f "$tmp" "$SETTINGS"
+    info "  statusLine.command = $STATUSLINE_CMD"
 fi
-info "  statusLine.command = $STATUSLINE_CMD"
 
 info "Done. Restart Claude Code or send a message to see the statusline."
 printf "${DIM}  Docs: https://github.com/${REPO}${RESET}\n"

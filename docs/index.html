@@ -204,7 +204,7 @@ per viewport (garden-framed-view), margin edge-codes (film-slate-edge-code).
 
 <header class="wrap plate">
   <h1>claude-code-statusline <span>— a meter for your Claude Code plan</span></h1>
-  <div class="tariff">435 tests · jq + curl · no daemon · no telemetry</div>
+  <div class="tariff">528 tests · bash + jq · no requests · no daemon · no telemetry</div>
 </header>
 
 <main class="wrap">
@@ -263,8 +263,8 @@ per viewport (garden-framed-view), margin edge-codes (film-slate-edge-code).
       <div class="answer"><b>The pin.</b> One notice, compacted to the room line 1 leaves, cut at its weakest joint. The number you act on is bold; the hue is the stance — cyan opportunity, yellow and red pressure, dim budget.</div>
     </div>
     <div class="row">
-      <div class="reading"><span class="br">≡!419k</span> <span class="y">≡~</span> <span class="d">!net</span><span class="cite">№ 0010</span></div>
-      <div class="answer"><b>Truth badges.</b> A prompt-cache break on resume (<code>≡!419k</code> — a full-prefix rewrite at 20× the read rate), a rebuild in progress, a fetch that failed and why. Silent while healthy: zero width spent on a warm cache.</div>
+      <div class="reading"><span class="br">≡!419k</span> <span class="y">≡~</span> <span class="d">~2h</span><span class="cite">№ 0010</span></div>
+      <div class="answer"><b>Truth badges.</b> A prompt-cache break on resume (<code>≡!419k</code> — a full-prefix rewrite at 20× the read rate), a rebuild in progress, a number last confirmed two hours ago. Silent while healthy: zero width spent on a warm cache.</div>
     </div>
   </div>
 </section>
@@ -277,7 +277,7 @@ per viewport (garden-framed-view), margin edge-codes (film-slate-edge-code).
     <div class="val"><h3>Numbers that don't lie</h3>
       <p>Wall-clock resets instead of decaying countdowns. A visible <code>[░░░░░░0%]</code> after <code>/compact</code> instead of a hidden bar. Stale data is badged, never passed off as fresh. Burn is a monotone envelope, never a re-earned dip.</p></div>
     <div class="val"><h3>Nothing running in the background</h3>
-      <p>No daemon, no telemetry, no npm. It runs when Claude Code renders the prompt, reads stdin plus one shared cached API call, prints its rows, exits. 435 bats tests on the one file.</p></div>
+      <p>No daemon, no telemetry, no npm. It runs when Claude Code renders the prompt, reads what Claude Code hands it, prints its rows, exits. It never calls an API. 528 bats tests on the one file.</p></div>
   </div>
 </section>
 
@@ -286,7 +286,7 @@ per viewport (garden-framed-view), margin edge-codes (film-slate-edge-code).
   <ul class="not">
     <li>Not a prompt framework — it renders the status rows for Claude Code's <code>statusLine</code> hook, nothing else.</li>
     <li>Quota badges need an OAuth (subscription) login; API-key accounts get everything except the quota cluster.</li>
-    <li>Bash + jq + curl on Linux/macOS. No Windows-native support (WSL works).</li>
+    <li>Bash + jq on Linux/macOS. No Windows-native support (WSL works).</li>
   </ul>
 </section>
 
@@ -295,7 +295,7 @@ per viewport (garden-framed-view), margin edge-codes (film-slate-edge-code).
 <footer class="wrap">
   <a href="https://github.com/thevibeworks/claude-code-statusline">GitHub</a>
   <a href="https://github.com/thevibeworks/claude-code-statusline/blob/main/CHANGELOG.md">Changelog</a>
-  <a href="https://github.com/thevibeworks/claude-code-statusline/blob/main/docs/api/oauth-usage.md">Wire contract</a>
+  <a href="https://github.com/thevibeworks/claude-code-statusline/blob/main/docs/api/oauth-usage.md">Usage payload</a>
   <a href="https://github.com/thevibeworks/claude-code-statusline/blob/main/docs/api/state-dir.md">State dir</a>
   MIT © thevibeworks
 </footer>

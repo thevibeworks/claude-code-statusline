@@ -1,0 +1,28 @@
+{
+  "session_id": "00000000-0000-4000-8000-00000000f004",
+  "transcript_path": "/nonexistent/fixture/transcript.jsonl",
+  "cwd": "/work/demo",
+  "prompt_id": "00000000-0000-4000-8000-00000000a004",
+  "effort": {"level": "high"},
+  "session_name": "fixture session",
+  "model": {"id": "claude-fable-5-2", "display_name": "Fable 5.2"},
+  "workspace": {"current_dir": "/work/demo", "project_dir": "/work/demo"},
+  "version": "2.1.337",
+  "output_style": {"name": "default"},
+  "cost": {"total_cost_usd": 3.1, "total_duration_ms": 9000000, "total_api_duration_ms": 1500000, "total_lines_added": 40, "total_lines_removed": 9},
+  "context_window": {
+    "total_input_tokens": 419000,
+    "total_output_tokens": 1800,
+    "context_window_size": 1000000,
+    "current_usage": {"input_tokens": 3, "output_tokens": 1800, "cache_creation_input_tokens": 997, "cache_read_input_tokens": 418000},
+    "used_percentage": 42,
+    "remaining_percentage": 58
+  },
+  "prompt_cache": {
+    "warm": false, "caching_observed": true, "ttl": "1h", "expires_at": 1800000000,
+    "requests": 52, "misses": 0, "expected_rebuilds": 0, "hit_ratio": 0.98,
+    "cache_write_tokens": 230000, "miss_recache_tokens": 0, "recache_tokens_if_cold": 419000
+  },
+  "thinking": {"enabled": true},
+  "rate_limits": {"seven_day": {"used_percentage": 45, "resets_at": 1800000000}}
+}

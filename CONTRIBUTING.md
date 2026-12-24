@@ -10,7 +10,8 @@ npm exec --yes bats -- t/   # or: brew install bats-core && bats t/
 
 ## Guidelines
 
-- One file per script. No external dependencies beyond `jq` and `curl`.
+- One file per script. No external dependency beyond `jq`, and no network
+  request: `statusline.sh` shows what Claude Code already has.
 - Test what you change. Add to `t/statusline.bats` or `t/install.bats`.
 - Match existing code style. Read the code before proposing rewrites.
 - Keep the statusline fast. It runs on every prompt render.

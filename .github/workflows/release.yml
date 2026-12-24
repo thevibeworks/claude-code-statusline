@@ -1,0 +1,34 @@
+# A tag becomes a GitHub release made from its CHANGELOG section: title from the
+# heading, body from the section. Nothing is written twice, and a tag whose
+# section is missing fails instead of publishing an empty release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: make check
+        run: make check
+      - name: release from the CHANGELOG section
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # heading: "## v0.42.0 — 2026-12-24 — subtitle"; body: until the next "## "
+          awk -v tag="$TAG" '
+            /^## / { if (on) exit; on = ($2 == tag); if (on) { print > "/tmp/heading"; next } }
+            on { print }
+          ' CHANGELOG.md > /tmp/notes.md
+          if [ ! -s /tmp/heading ]; then
+            echo "::error::CHANGELOG.md has no '## $TAG' section; add it, then re-push the tag"
+            exit 1
+          fi
+          TITLE=$(sed -E 's/^## //; s/ — [0-9]{4}-[0-9]{2}-[0-9]{2} — / — /' /tmp/heading)
+          gh release create "$TAG" --verify-tag --title "$TITLE" --notes-file /tmp/notes.md

@@ -5,9 +5,12 @@ readers (dashboards, ad-hoc `jq`) and cooperating writers can consume
 it without reverse-engineering the script. Everything here is safe to
 read concurrently.
 
-- Contract version: **2** (bump on any breaking layout/field change; this
-  file is the changelog)
-- Synced with: statusline.sh v0.39.0
+- Contract version: **3** (bump on any breaking layout/field change; this
+  file is the changelog). v3: nothing here is fetched any more. `fetched_at`
+  is when a session last heard from the API; `five_at`, `seven_at` and
+  `detail_at` date each part, and `source` and `account_uuid` are new; the prepaid, `usage.err`,
+  `usage.noquery` and `ca-bundle.pem` files are no longer written.
+- Synced with: statusline.sh v0.42.0
 - Permissions: the script runs under `umask 077` — files are owner-only.
   Caches hold account PII (email, uuid, org names).
 
@@ -28,18 +31,22 @@ a writer that cannot honor all of them must use its own dir instead:
   samples) must not blank model-derived state — take the newest record
   that has one.
 - **Rotation is shared.** 32 MiB cap, single `.1` backup, and the
-  `usage.jsonl.rotate.lock` mkdir-lock before any `mv`. Either writer
+  `usage.jsonl.rotate.lock` mkdir-lock before any `mv`, with the size
+  measured again under it (else the second of two writers moves a new log over
+  the history). A lock older than 60 s is orphaned: remove it. Either writer
   may rotate; readers read `.1` then current.
-- **Caches are a fetch pool.** A `usage.cache` with fresh `fetched_at`
-  is a fetch already made — use it instead of hitting the API, and do
-  not re-log a sample served from it (one observation, one record).
-  After a successful fetch, publish it back atomically (tmp + rename).
-  `profile.cache` likewise (raw profile; mtime is the fetch time,
-  24 h TTL). `*.lock` files are advisory between statusline processes;
-  cross-tool safety comes from atomic rename.
+- **No writer calls Anthropic.** What lands here is what Claude Code already
+  had: `rate_limits` from its statusline stdin, or the reading it keeps in
+  `.claude.json`. No token is used.
+- **One observation, one record.** Publish an observation to `usage.cache`
+  atomically (tmp + rename) only if it is newer than the one there, dated when
+  it was MADE, not when it was found. Do not re-log a sample read from the
+  cache. An idle session's stdin is not an observation (see `fetched_at`).
+  `*.lock` files are advisory between statusline processes; cross-tool safety
+  comes from atomic rename.
 - **Partition by uuid, read the union.** A directory is where a sample
   LANDED, not who it belongs to: the same account reaches the top level
-  when an untagged statusline fetched and `accounts/<tag>/` when a
+  when an untagged statusline logged and `accounts/<tag>/` when a
   tagged container did (measured: 301 days at the root, 28 in the tagged
   dir, one uuid). Aggregating readers (forecast, ledger, report) read
   every store under the root — top level plus every `accounts/*/` — and
@@ -53,19 +60,21 @@ a writer that cannot honor all of them must use its own dir instead:
 
 ```
 ~/.claude/statusline/                     account state, DEFAULT account
-  usage.cache                             last /api/oauth/usage response + fetched_at
-  profile.cache                           last /api/oauth/profile response (24h TTL)
-  prepaid_credits.cache                   prepaid balance + fetched_at (5m TTL)
+  usage.cache                             the newest usage reading, plus when and from where
+  profile.cache                           who the account is, from the login Claude Code keeps on disk
+  sync.stamp, sync.lock                   epoch and holder of the last background pass (one a minute per account)
   forecast.cache                          learned weekday + hour burn profile (hourly rebuild)
-  week.cache                              week-row cells: 7d per-window + 5h per-half-hour burn (rebuilt when usage.jsonl grows)
-  stdin_seen                              last stdin rate_limits pair logged (`5h|7d epoch`) — dedupe for source:stdin samples
+  week.cache                              week-row cells: 7d per-window + 5h per-hour burn (rebuilt by the background pass; renders only read it)
+  stdin_seen                              last stdin rate_limits pair logged (`5h|7d epoch`, `-|7d epoch` with no 5h) — dedupe for source:stdin samples
   usage.jsonl                             append-only usage/session event log
   usage.jsonl.1                           single rotation backup (32 MiB cap)
-  logs/statusline.log                     debug log (only with --debug; 1 MiB cap)
-  sessions/                               per-session render state (all accounts)
+  logs/statusline.log                     debug log (only with --debug; 1 MiB cap, one .1 backup). Stdin is logged redacted (session name, cwd, transcript path, workspace/worktree and *_dir/*_path/url fields masked); paths under home are written as ~/; no email, name, account or org id is logged
+  prune.stamp                             epoch of the last daily sweep (statusline-only)
+  sessions/                               per-session render state (all accounts; pruned after 7 days)
     <session_id>_cache_health             prompt-cache health state machine
     <session_id>_quota_seen               5h/7d bump-flash state
     <session_id>_flash_seen               generic +N/-N change-flash state
+    <session_id>_api_seen                 the session's API time at its last render: whether stdin is news
   accounts/<tag>/                         same account-state set, one dir per
     usage.cache … usage.jsonl               tagged account (multi-account homes)
 ```
@@ -76,29 +85,49 @@ containers created by pre-v0.18 deva — a `credentials-file`
 shared `~/.claude` with per-container credential overlays), all account
 state lives under `accounts/<tag>/` instead of the top level. The top level then belongs to the untagged/default account
 only. Tags are sanitized to `[A-Za-z0-9._-]`, max 24 chars, no leading
-dot. `*.lock` files (`usage.lock`, `oauth_refresh.lock`, …) are transient
-fetch locks — readers ignore them.
+dot. `*.lock` files are transient — readers ignore them. The statusline uses no
+OAuth token and never writes `.credentials.json` or `.claude.json`.
+
+Pruning: once a day (`prune.stamp`), in the background pass, the
+statusline deletes `sessions/<id>_{cache_health,quota_seen,flash_seen,notice_seen,api_seen}`
+and orphaned `*.tmp.<pid>` files it writes (`*.cache.tmp.*`, `*_seen.tmp.*`,
+`*.err.tmp.*`, `ca-bundle.pem.tmp.*`) older than 7 days, at the top level, in `accounts/*/`
+and in `sessions/`. It matches only those names, never touches `providers/`
+or `calendar-alerts*`, and keeps the `sessions/` dir: its newest file mtime
+stays the activity signal it was.
 
 ## Files
 
 ### usage.cache
 
-The raw `/api/oauth/usage` response (see `oauth-usage.md`) plus one field:
+The usage payload (see `oauth-usage.md`) plus what dates it:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `fetched_at` | int epoch s | When this fetch succeeded |
+| `fetched_at` | int epoch s | When this account was last heard from: the newer of the two window clocks below. From stdin: the render right after a session's API response, never an idle repeat |
+| `five_at`, `seven_at` | int epoch s | When `five_hour` and `seven_day` were each observed. They differ: whole sessions report no 5h (2.1.337), and their responses must not make an old one look current. Absent: use `fetched_at`. `0`: never observed |
+| `detail_at` | int epoch s | When everything else (`limits[]` scoped rows, `extra_usage`, `cedar_ember`) was observed: the last `/usage` in Claude Code. Absent in caches older than v3; then `fetched_at` covers it. `0`: unknown |
+| `source` | string | Who observed `fetched_at`: `stdin` or `claude-code` |
+| `account_uuid` | string | Whose numbers. Ignore the file when it names another login than the live one. Without it, the owner is the account in `profile.cache` beside it |
+| `five_hour` | object, null or absent | `null`: the plan has no 5h cap. Absent: nobody has reported one. Never read absent as "no cap" or as idle |
 | `five_hour.utilization` | number, 0+ | 5h window used %. The API has emitted 101 at the binding wall; consumers should treat >=100 as capped, not as extra precision. |
 | `five_hour.resets_at` | ISO-8601 | 5h window end |
 | `seven_day.*` | same | 7d window |
 | `extra_usage.*` | object | overage spend (see oauth-usage.md) |
 | `limits[]` | array | scoped limits (`weekly_scoped` per-model caps) |
+| `cedar_ember.grants[]` | array | limit-reset grants with `ends_at`, `resets_left`, `clears[]`, `usable_now`, `percent_used{}` (see oauth-usage.md, "Opt-in sections"). Null or absent = not reported, not "none" |
 
-Freshness: refreshed on an adaptive TTL (30s at >= 80% 5h util up to 300s
-when idle); a `usage.err` JSON file appears during fetch-failure cooldowns
-(`{at, code, count, cooldown, msg?}`) and is removed on the next success.
-Treat `fetched_at` as authoritative staleness; anything older than ~1h
-means no active session is feeding this account.
+Freshness: moves with Claude Code's responses, so an account nobody is using
+keeps its last numbers. Treat `fetched_at` as authoritative staleness; anything
+older than ~1h means no active session is feeding this account. A window whose
+`resets_at` has passed has ended: read it as empty, not as its last number. A
+5h or a scoped row more than ~1h behind is a floor: do not combine it with a
+live 7d. Merge readings per window, by their own clocks.
+
+Ownership: when the login in a directory changes, the pass drops `usage.cache`,
+`forecast.cache`, `week.cache`, `seven_seen` and `stdin_seen` there. A tagged
+directory whose credentials name no account never takes its name from
+`.claude.json`, which sibling accounts may share.
 
 #### Two pools, one wall
 
@@ -145,9 +174,12 @@ account — is deliberately NOT published. Measured at n=22 it sits in a
 
 ### profile.cache
 
-Raw `/api/oauth/profile` response: `account.{uuid,email,display_name,…}`,
-`organization.{uuid,name,organization_type,rate_limit_tier,…}`. Refreshed
-at most daily, only from the usage fetch path.
+`account.{uuid,email,display_name,…}` and
+`organization.{uuid,name,organization_type,rate_limit_tier,subscription_created_at,…}`,
+in the shape of the old `/api/oauth/profile` response. Built by the background
+pass from `oauthAccount` in `.claude.json` when that names the signed-in
+account, else from the id and plan in the credentials file alone. Fields an
+older fetch left (`subscription_status`) are kept for the same account.
 
 ### forecast.cache
 
@@ -311,12 +343,20 @@ window start, both snapped to the 5-min grid the window keys use;
 `log_sig` is usage.jsonl's `mtime:size`; `week` and `five` are
 `span_lo span_hi cell:cost,...` — the log's coverage span (epoch) and, per
 cell, the points observed in it. `week`: per 5h slot of the period, the
-7d points that window burned (max - min of `seven_day.utilization`,
-samples keyed by `five_hour.resets_at` rounded to 5 min). `five`: per
-half hour of the current 5h window, the 5h points added (each positive
-step between consecutive samples credited to the later sample's cell).
-Rebuilt when either period, the signature, or a 5-min TTL disagrees;
-safe to delete. Partitioned by `user.uuid` against `profile.cache` —
+7d points observed in it (max - min of `seven_day.utilization`). A sample
+inside a 5h window takes its window's slot (keyed by `five_hour.resets_at`
+rounded to 5 min); a sample with `five_hour: null` has no window and takes
+the slot its timestamp falls in, `floor((timestamp - period_start) / 18000)`
+with `period_start = seven_day.resets_at - 604800` — the sample's own
+reset (rounded to 5 min), so a row logged at or after that reset, or one
+from another period, is not drawn on this one. A `five_hour` object
+whose `resets_at` is null is an idle window, not a missing cap, and adds no
+7d cell. `five`: per hour of the current 5h window, the 5h points added
+(each positive step between consecutive samples credited to the later
+sample's cell). Built by the background pass when either period, the
+signature, or a 5-min TTL disagrees, and only when the week row is on
+(`--week auto|always`); a render reads the cache as it is and
+uses a half only when its period matches. Safe to delete. Partitioned by `user.uuid` against `profile.cache` —
 the default (untagged) dir predates account scoping and a real one holds
 a dozen uuids. Note the cell math rounds the window key to 5 min but
 floors the slot, so an unaligned period can draw a window one cell left.
@@ -327,8 +367,8 @@ Append-only, one JSON object per line, three event types:
 
 | `type` | Emitted | Payload |
 |--------|---------|---------|
-| `usage` | every successful usage fetch; and (`source:"stdin"`) every changed 5h/7d pair Claude Code hands the statusline on stdin, >= 60 s apart — same window keys, `user.uuid` from profile.cache, no `organization`/`extra_usage`/`limits` | `session_id`, `timestamp`, `user{email,name,uuid,…}`, `organization{…}`, `five_hour`, `seven_day`, `seven_day_opus`, `extra_usage`, `limits[]`, `model`, `predicted_end` |
-| `session_start` | first fetch of a genuinely newer 5h window | `session_id`, `timestamp`, `five_hour_window_end`, `seven_day_window_end` |
+| `usage` | (`source:"stdin"`) every changed 5h/7d pair a session hears from the API, >= 60 s apart — `user.uuid` of the signed-in account, no `organization`/`extra_usage`/`limits`. When stdin carries no `five_hour` (whole sessions on 2.1.337) the row leaves the key out ("not reported"), or says `five_hour: null` when the account has no cap; readers place both by `timestamp`. (`source:"claude-code"`) each new reading Claude Code keeps, whole, dated when it was taken; `session` is null. Rows with no `source` are fetches by a statusline older than v0.42 | `session_id`, `timestamp`, `user{email,name,uuid,…}`, `organization{…}`, `five_hour`, `seven_day`, `seven_day_opus`, `extra_usage`, `limits[]`, `model`, `predicted_end` |
+| `session_start` | first full reading of a genuinely newer 5h window | `session_id`, `timestamp`, `five_hour_window_end`, `seven_day_window_end` |
 | `session_end` | 5h window rolled while a different session was last | `session_id`, `timestamp` |
 
 **Markers in logs written before this fix are noise.** The boundary test
@@ -352,12 +392,11 @@ cannot be learned next month):
 | `model` | string \| null | model id active in the logging session, `[1m]` suffix included |
 | `predicted_end` | int \| null | the learned walk's end-of-week projection at sample time; null until the profile is warm. Compare against the window's observed final to measure forecast accuracy. |
 
-And a `session` object — the half of the picture `/api/oauth/usage` does
-not have. The quota endpoint answers "how full is the account" in
+And a `session` object — the half of the picture the usage reading does
+not have. It answers "how full is the account" in
 percent and nothing else (`limit_dollars` is null on subscription
 plans); Claude Code hands the rest to the statusline on stdin, on every
-render, for free. Both writers (`api` and `source:"stdin"`) carry it;
-`null` when there is no stdin context (subcommands, tests).
+render, for free. `source:"stdin"` rows carry it; it is `null` on the rest.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -413,7 +452,7 @@ points). The failure mode is a bounded under-count, which costs a missed
 warning — the over-count cost a false alarm on every render.
 
 **4. `source:"stdin"` samples are integer-truncated.** Claude Code sends
-`used_percentage` as an int; the API sends `utilization` as a float.
+`used_percentage` as an int; older fetched rows hold a float.
 Mixing them puts a +-1 sawtooth in the series, which (2) also absorbs.
 stdin samples additionally carry no `limits[]`, `extra_usage` or
 `organization` — the scoped (per-model) series has holes wherever a
@@ -428,7 +467,7 @@ infers them:
   next sample, attributed to the wrong time.
 - **`model` is the logging session's, not the spender's.** Quota is
   account-wide and many sessions share it; the model on a record is
-  whichever session happened to win the fetch. Per-model attribution
+  whichever session logged the row. Per-model attribution
   comes from `limits[]` (the scoped cap) or from Claude Code's own
   transcripts, never from this field.
 
@@ -442,4 +481,7 @@ infers them:
    content, not mtime).
 4. Tolerate absent files — every file appears lazily on first use.
 5. Parse leniently: server responses are stored verbatim, so upstream
-   field additions land here without a version bump.
+   field additions land here without a version bump. Read `usage.jsonl`
+   one line at a time and skip a line that does not parse
+   (`jq -R 'fromjson? | objects'`): a torn line has been observed, and a
+   reader that stops there loses every row stored after it.

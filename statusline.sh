@@ -4,7 +4,8 @@
 # Themes: minimal, compact, detailed, developer, manager
 # Styles: single-block, unicode-blocks, bracketed-bars, filled-dots, square-blocks, line-segments, ascii-bars, percent-only, fraction-display
 # Extra modes: auto (default, shows when quota runs out or extra >= 50%), always, on-limit, off
-# Advisor modes: auto (default, second line under quota pressure or expiring surplus), always (adds weekly budget when calm), off
+# Advisor modes: auto (default, a second row only for a `!` pressure notice line 1 lacks), always (adds the `+` advice and the weekly budget), off
+# Week modes: off (default), auto (the 7d ledger row once it has history), always
 
 # Every width below is a `${#var}` count. Under a C/POSIX locale bash counts
 # BYTES, so `█░░░░░` is 18 wide, `≡` 3, `—` 3 — line 1 gets padded short and
@@ -23,6 +24,19 @@ if [ "${#_probe}" -ne 1 ]; then
 fi
 unset _probe _loc
 
+# One clock for the whole render. Claude Code re-runs this script on every
+# prompt render and cancels it after 300 ms of debounce; a `date +%s` fork
+# per call site was a fifth of all external execs. bash >= 4.2's builtin
+# strftime reads the clock without one; older bash — macOS's /bin/bash is
+# 3.2, and it has no `%(...)T` — pays one `date`. Functions fall back to
+# `date` when NOW is unset (the test harness sources them on their own); the
+# background pass re-reads it once it holds the lock.
+read_clock() {
+    printf -v NOW '%(%s)T' -1 2>/dev/null
+    [[ "$NOW" =~ ^[0-9]+$ ]] || NOW=$(date +%s)
+}
+read_clock
+
 progress_bar_style="unicode-blocks"
 stat_order="activity,time,cost,model,user,quota,extra"
 path_display="project" # project, cwd, full, relative
@@ -30,7 +44,7 @@ alignment="left-right" # left-right, right-left, center
 theme=""
 advisor_display_mode="auto" # auto, always, off
 notice_display_mode="${STATUSLINE_NOTICE:-auto}" # auto, off — the fading row 3
-week_display_mode="auto"    # auto, always, off — the 7d window ledger row
+week_display_mode="off"     # off, auto, always — the 7d window ledger row
 # Context limit: auto-detected from model.id. 1M when the family ships 1M by
 # default (e.g. fable — CLI strips its [1m] suffix since 2.1.173) OR when the id
 # carries an explicit [1m] opt-in suffix (e.g. opus/sonnet); otherwise 200k.
@@ -76,6 +90,9 @@ NOTICE_TAIL_SECS=3600            # "this 5h window is closing" horizon
 NOTICE_TAIL_MIN_UNUSED=20        # ...and only with this much of it still unspent
 NOTICE_SCOPE_MIN_PCT=70          # model-scoped weekly this deep is worth steering around
 NOTICE_SCOPE_LEAD_PCT=20         # ...once it leads the account 7d by this much
+NOTICE_GRANT_WARN_SECS=172800    # an unused limit reset this close to its end is a wall
+NOTICE_GRANT_URGENT_SECS=43200   # ...and red inside this
+GRANT_REDEEM_AT="claude.ai/settings/usage"
 ADVISOR_UNDERUSE_MIN_5H=25       # underuse advice only in an engaged session (5h >= this)
 # Cache-badge marker. Triple bar (U+2261 IDENTICAL TO): three stacked
 # horizontal lines read as layered cache tiers. Single-column text glyph, so
@@ -127,7 +144,9 @@ fi
 # other UIDs — important when ~/.claude is a shared bind-mount across containers.
 umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+case "$0" in */*) _script_dir="${0%/*}" ;; *) _script_dir="." ;; esac
+SCRIPT_DIR="$(cd "$_script_dir" && pwd)"
+unset _script_dir
 
 # Resolve claude home — OrbStack sets $HOME to macOS host path,
 # but credentials/settings live in the Linux user's actual home.
@@ -138,12 +157,11 @@ if [ ! -d "$CLAUDE_HOME/.claude" ]; then
 fi
 
 # Shared statusline state under the resolved claude home. Account-scoped
-# data (usage/profile/prepaid + usage.jsonl) lives at the top level so a
-# single fetch serves all concurrent sessions instead of one fetch per
-# session. Per-session cache-health state lives under sessions/.
+# data (usage, profile, usage.jsonl) lives at the top level so what one
+# session hears from Claude Code serves them all. Per-session cache-health state lives under sessions/.
 #
 #   ~/.claude/statusline/                  <- CLAUDE_DATA_DIR  (account-scoped)
-#     usage.cache, profile.cache, prepaid_credits.cache, usage.jsonl
+#     usage.cache, profile.cache, usage.jsonl
 #   ~/.claude/statusline/sessions/         <- CLAUDE_CACHE_DIR (per-session)
 #     <session_id>_cache_health
 #
@@ -172,14 +190,13 @@ fi
 # overlays broke that — deva-style runners bind-mount a different
 # .credentials.json per container over the SAME shared ~/.claude, so the
 # "account-scoped" caches above would bleed across accounts (B renders A's
-# quota whenever A fetched last; profile.cache sticks to the first account
-# for 24h). The credentials file itself has no stable identity (tokens
-# rotate), so the runner must say which account this session is:
+# quota whenever A rendered last). The runner says which account this
+# session is:
 #   STATUSLINE_ACCOUNT  explicit label, wins always
 #   DEVA_AUTH_TAG       from deva >= 0.18 (auth-file-<stem>, api-key-<n>, env);
 #                       auth-default means single-account -> no scoping
 # When set, account state moves to accounts/<tag>/ under the shared dir:
-# same-account sessions still share one fetch, different accounts stop
+# same-account sessions still share one cache, different accounts stop
 # clobbering each other. An explicit CLAUDE_DATA_DIR/CLAUDE_CACHE_DIR
 # override is the caller's layout — respected verbatim, no rescoping.
 ACCOUNT_TAG=""
@@ -206,7 +223,8 @@ elif [ "${DEVA_AUTH_METHOD:-}" = "credentials-file" ] && [ -n "${DEVA_AUTH_DETAI
 fi
 # Env-derived path component: filesystem-safe charset, bounded length, no
 # dot-leading names (blocks "..", hidden dirs).
-ACCOUNT_TAG=$(printf '%s' "$ACCOUNT_TAG" | tr -cd 'A-Za-z0-9._-' | cut -c1-24)
+ACCOUNT_TAG="${ACCOUNT_TAG//[!A-Za-z0-9._-]/}"
+ACCOUNT_TAG="${ACCOUNT_TAG:0:24}"
 case "$ACCOUNT_TAG" in .*) ACCOUNT_TAG="" ;; esac
 if [ -n "$ACCOUNT_TAG" ] && [ -z "$CLAUDE_DATA_DIR_OVERRIDDEN" ]; then
     CLAUDE_ACCOUNT_DIR="$CLAUDE_ACCOUNT_DIR/accounts/$ACCOUNT_TAG"
@@ -277,15 +295,65 @@ rotate_debug_log() {
     fi
 }
 
+# Fork-free: --debug sits on the installed command line, so this runs on
+# every render. The timestamp is the builtin strftime, and the directory and
+# the size check (one `stat`) happen once per run, not once per line — the
+# per-line date/dirname/mkdir/stat cost 36 execs a render. What it logs is
+# redacted at the source: stdin goes through the main parse with its paths
+# and session name masked, and no API response body is ever written here —
+# nor the account's email, name or ids. A path under the home dir is written
+# from `~/`: the home names the user, the rest is what debugging needs.
+_debug_log_ready=""
 debug_log() {
-    if [ "$debug_mode" = true ]; then
-        local msg="[$(date '+%Y-%m-%d %H:%M:%S')] [pid:$$] DEBUG: $*"
-        echo "$msg" >&2
-        mkdir -p "$(dirname "$DEBUG_LOG")" 2>/dev/null
+    [ "$debug_mode" = true ] || return 0
+    # shellcheck disable=SC2088  # the literal `~/` is what gets written
+    local ts msg dir home tilde='~/'
+    printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1 2>/dev/null || ts=$(date '+%Y-%m-%d %H:%M:%S')
+    msg="[$ts] [pid:$$] DEBUG: $*"
+    for home in "${CLAUDE_HOME:-}" "${HOME:-}"; do
+        [ -n "$home" ] && [ "$home" != / ] || continue
+        home="${home%/}/"
+        msg="${msg//"$home"/$tilde}"
+    done
+    printf '%s\n' "$msg" >&2
+    if [ -z "$_debug_log_ready" ]; then
+        _debug_log_ready=1
+        dir="${DEBUG_LOG%/*}"
+        [ "$dir" = "$DEBUG_LOG" ] || [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null
         rotate_debug_log "$DEBUG_LOG"
-        # O_APPEND: each small write is atomic, so interleaving across
-        # concurrent processes never corrupts a line.
-        echo "$msg" >> "$DEBUG_LOG" 2>/dev/null
+    fi
+    # O_APPEND: each small write is atomic, so interleaving across
+    # concurrent processes never corrupts a line.
+    printf '%s\n' "$msg" >>"$DEBUG_LOG" 2>/dev/null
+}
+
+# `mkdir -p` for a file's directory, and no exec at all when it exists —
+# which, for the per-session state written every render, is always.
+ensure_parent_dir() {
+    local dir="${1%/*}"
+    [ "$dir" = "$1" ] || [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null
+}
+
+# The per-session state files are tiny fixed-shape JSON that this script
+# alone writes, every render; building them with printf instead of `jq -n`
+# saves an exec per file per frame. This sets <var> to a JSON integer: the
+# value itself, or null when it is empty or not an integer — and, with
+# `pos`, when it is not above zero (the jq writers' `if $x > 0` rule).
+json_int_v() { # json_int_v <var> <value> [pos]
+    if [[ "$2" =~ ^(0|-?[1-9][0-9]*)$ ]] && { [ "${3:-}" != pos ] || [ "$2" -gt 0 ]; }; then
+        printf -v "$1" '%s' "$2"
+    else
+        printf -v "$1" 'null'
+    fi
+}
+
+lower_v() { # lower_v <var> <string>: <var> = <string> lowercased
+    # ${s,,} is bash 4; on macOS's /bin/bash 3.2 it is a "bad substitution"
+    # that kills the calling function (the fb badge went missing with it).
+    if [ "${BASH_VERSINFO[0]}" -ge 4 ]; then
+        printf -v "$1" '%s' "${2,,}"
+    else
+        printf -v "$1" '%s' "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
     fi
 }
 
@@ -423,9 +491,9 @@ elif [ "$test_mode" = true ]; then
     if [ -n "$test_data" ]; then
         input="$test_data"
     else
-        input=$(cat)
+        IFS= read -r -d '' input || true
     fi
-    debug_log "TEST MODE ENABLED: input data: ${input:0:200}..."
+    debug_log "TEST MODE ENABLED"
 
     mock_context='{
         "type": "assistant",
@@ -437,7 +505,7 @@ elif [ "$test_mode" = true ]; then
         }
     }'
 
-    temp_transcript="/tmp/statusline-test-$(date +%s).jsonl"
+    temp_transcript="/tmp/statusline-test-${NOW}-$$.jsonl"
     echo "$mock_context" >"$temp_transcript"
 
     input=$(echo "$input" | jq --arg transcript "$temp_transcript" '{
@@ -456,50 +524,67 @@ elif [ "$test_mode" = true ]; then
         rate_limits: .rate_limits,
         prompt_cache: .prompt_cache
     }' 2>/dev/null)
-    debug_log "TEST MODE: transformed input: ${input:0:300}..."
 else
-    input=$(cat)
-    debug_log "RAW STDIN: $input"
+    # the builtin, not `cat`: one exec fewer on every render
+    IFS= read -r -d '' input || true
 fi
 
-# Parse all fields in a single jq call for speed
-eval "$(echo "$input" | jq -r '
-    @sh "model_display=\(.model.display_name // "Unknown")",
-    @sh "model_id=\(.model.id // "")",
-    @sh "current_dir=\(.workspace.current_dir // .cwd // "/")",
-    @sh "project_dir=\(.workspace.project_dir // "")",
-    @sh "cwd=\(.cwd // "")",
-    @sh "cost_usd=\(.cost.total_cost_usd // 0)",
-    @sh "lines_added=\(.cost.total_lines_added // 0)",
-    @sh "lines_removed=\(.cost.total_lines_removed // 0)",
-    @sh "api_duration_ms=\(.cost.total_api_duration_ms // 0)",
-    @sh "duration_ms=\(.cost.total_duration_ms // 0)",
-    @sh "transcript_path=\(.transcript_path // "")",
-    @sh "cli_version=\(.version // "")",
-    @sh "exceeds_200k=\(.exceeds_200k_tokens // false)",
-    @sh "ctx_pct=\(.context_window.used_percentage // "")",
-    @sh "ctx_size=\(.context_window.context_window_size // "")",
-    @sh "ctx_total_in=\(.context_window.total_input_tokens // "")",
-    @sh "effort_level=\(.effort.level // "")",
-    @sh "fast_mode=\(.fast_mode // false)",
-    @sh "rl_five_pct=\(.rate_limits.five_hour.used_percentage // "")",
-    @sh "rl_five_reset=\(.rate_limits.five_hour.resets_at // "")",
-    @sh "rl_seven_pct=\(.rate_limits.seven_day.used_percentage // "")",
-    @sh "rl_seven_reset=\(.rate_limits.seven_day.resets_at // "")",
-    @sh "cache_read_tokens=\(.context_window.current_usage.cache_read_input_tokens // "")",
-    @sh "cache_creation_tokens=\(.context_window.current_usage.cache_creation_input_tokens // "")",
-    @sh "cache_creation_1h_tokens=\(.context_window.current_usage.cache_creation.ephemeral_1h_input_tokens // .context_window.current_usage.cache_creation.ephemeral_1h // "")",
-    @sh "cache_creation_5m_tokens=\(.context_window.current_usage.cache_creation.ephemeral_5m_input_tokens // .context_window.current_usage.cache_creation.ephemeral_5m // "")",
-    @sh "uncached_input_tokens=\(.context_window.current_usage.input_tokens // "")",
-    @sh "pc_present=\(if (.prompt_cache | type) == "object" then 1 else "" end)",
-    @sh "pc_ttl=\(.prompt_cache.ttl // "")",
-    @sh "pc_expires_at=\(.prompt_cache.expires_at // "")",
-    @sh "pc_misses=\(.prompt_cache.misses // "")",
-    @sh "pc_rebuilds=\(.prompt_cache.expected_rebuilds // "")",
-    @sh "pc_miss_recache=\(.prompt_cache.miss_recache_tokens // "")",
-    @sh "pc_last_miss_at=\(.prompt_cache.last_miss_at // "")",
-    @sh "pc_recache_if_cold=\(.prompt_cache.recache_tokens_if_cold // "")",
-    @sh "stdin_session_id=\(.session_id // "")"
+# Parse all fields in a single jq call for speed. Under --debug the same call
+# also hands back stdin for the log, structure intact so a frame can be
+# replayed, with what identifies the work masked: the session name (an
+# AI-written conversation title), cwd, the transcript path, everything under
+# workspace and worktree, and any field named like a location (*_dir, *_path,
+# *_cwd, url).
+_debug_json=false
+[ "$debug_mode" = true ] && _debug_json=true
+stdin_redacted=""
+eval "$(printf '%s' "$input" | jq -r --argjson dbg "$_debug_json" '
+    def redacted:
+        reduce (paths(type == "string") | select(
+            (.[0] | IN("session_name", "cwd", "transcript_path", "workspace", "worktree"))
+            or any(.[]; type == "string" and test("(^|_)(dir|dirs|path|cwd|url)$"))
+        )) as $p (.; setpath($p; "<redacted>"));
+    @sh "stdin_redacted=\(if $dbg then (redacted | tojson) else "" end | tostring)",
+    @sh "model_display=\(.model.display_name // "Unknown" | tostring)",
+    @sh "model_id=\(.model.id // "" | tostring)",
+    @sh "current_dir=\(.workspace.current_dir // .cwd // "/" | tostring)",
+    @sh "project_dir=\(.workspace.project_dir // "" | tostring)",
+    @sh "cwd=\(.cwd // "" | tostring)",
+    @sh "cost_usd=\(.cost.total_cost_usd // 0 | tonumber? // 0 | tostring)",
+    @sh "lines_added=\(.cost.total_lines_added // 0 | tonumber? // 0 | tostring)",
+    @sh "lines_removed=\(.cost.total_lines_removed // 0 | tonumber? // 0 | tostring)",
+    @sh "api_duration_ms=\(.cost.total_api_duration_ms // 0 | tonumber? // 0 | tostring)",
+    @sh "duration_ms=\(.cost.total_duration_ms // 0 | tonumber? // 0 | tostring)",
+    @sh "transcript_path=\(.transcript_path // "" | tostring)",
+    @sh "cli_version=\(.version // "" | tostring)",
+    @sh "exceeds_200k=\(.exceeds_200k_tokens // false | tostring)",
+    @sh "ctx_pct=\(.context_window.used_percentage // "" | tonumber? // "" | tostring)",
+    @sh "ctx_size=\(.context_window.context_window_size // "" | tonumber? // "" | tostring)",
+    @sh "ctx_total_in=\(.context_window.total_input_tokens // "" | tonumber? // "" | tostring)",
+    @sh "effort_level=\(.effort.level // "" | tostring)",
+    @sh "fast_mode=\(.fast_mode // false | tostring)",
+    @sh "rl_five_pct=\(.rate_limits.five_hour.used_percentage // "" | tonumber? // "" | tostring)",
+    @sh "rl_five_reset=\(.rate_limits.five_hour.resets_at // "" | tostring)",
+    @sh "rl_seven_pct=\(.rate_limits.seven_day.used_percentage // "" | tonumber? // "" | tostring)",
+    @sh "rl_seven_reset=\(.rate_limits.seven_day.resets_at // "" | tostring)",
+    @sh "cache_read_tokens=\(.context_window.current_usage.cache_read_input_tokens // "" | tonumber? // "" | tostring)",
+    @sh "cache_creation_tokens=\(.context_window.current_usage.cache_creation_input_tokens // "" | tonumber? // "" | tostring)",
+    @sh "cache_creation_1h_tokens=\(.context_window.current_usage.cache_creation.ephemeral_1h_input_tokens // .context_window.current_usage.cache_creation.ephemeral_1h // "" | tonumber? // "" | tostring)",
+    @sh "cache_creation_5m_tokens=\(.context_window.current_usage.cache_creation.ephemeral_5m_input_tokens // .context_window.current_usage.cache_creation.ephemeral_5m // "" | tonumber? // "" | tostring)",
+    @sh "uncached_input_tokens=\(.context_window.current_usage.input_tokens // "" | tostring)",
+    @sh "pc_present=\(if (.prompt_cache | type) == "object" then 1 else "" end | tostring)",
+    @sh "pc_ttl=\(.prompt_cache.ttl // "" | tostring)",
+    @sh "pc_expires_at=\(.prompt_cache.expires_at // "" | tonumber? // "" | tostring)",
+    @sh "pc_misses=\(.prompt_cache.misses // "" | tonumber? // "" | tostring)",
+    @sh "pc_rebuilds=\(.prompt_cache.expected_rebuilds // "" | tonumber? // "" | tostring)",
+    @sh "pc_miss_recache=\(.prompt_cache.miss_recache_tokens // "" | tonumber? // "" | tostring)",
+    @sh "pc_last_miss_at=\(.prompt_cache.last_miss_at // "" | tonumber? // "" | tostring)",
+    @sh "pc_recache_if_cold=\(.prompt_cache.recache_tokens_if_cold // "" | tonumber? // "" | tostring)",
+    @sh "pc_warm=\(.prompt_cache.warm | if . == null then "" else tostring end | tostring)",
+    @sh "pc_observed=\(.prompt_cache.caching_observed | if . == null then "" else tostring end | tostring)",
+    @sh "pc_miss_cause=\(.prompt_cache.last_miss_cause.causes
+        | if type == "array" then map(tostring | gsub("_"; " ")) | join(", ") else "" end | tostring)",
+    @sh "stdin_session_id=\(.session_id // "" | tostring)"
 ' 2>/dev/null)"
 
 # Families that ship a 1M context window by default. Claude Code 2.1.173+ omits
@@ -526,27 +611,30 @@ get_context_limit() {
     fi
 }
 
-debug_log "PARSED INPUT: model=$model_display (id=$model_id) cwd=$current_dir cost=$cost_usd ctx_pct=$ctx_pct exceeds_200k=$exceeds_200k api_duration_ms=$api_duration_ms"
+[ -n "$stdin_redacted" ] && debug_log "STDIN: $stdin_redacted"
+debug_log "PARSED INPUT: model=$model_display (id=$model_id) cost=$cost_usd ctx_pct=$ctx_pct exceeds_200k=$exceeds_200k api_duration_ms=$api_duration_ms"
 
-# Terminal width, best signal first. The statusline runs with stdout on a
-# pipe, where bare `tput cols` answers a flat 80 no matter how wide the real
-# terminal is — the controlling tty (when we still have one) and an inherited
-# COLUMNS both beat it. The advisor row additionally anchors on line 1's
-# actual rendered width (see format_output), so a wrong width degrades the
-# gap, never the alignment between the two rows.
-term_width=""
-term_width_trusted=1  # tty or COLUMNS (Claude Code sets it): a real edge
-if [ -e /dev/tty ]; then
-    term_width=$({ stty size </dev/tty; } 2>/dev/null | awk '{print $2}')
-fi
-if ! [ "$term_width" -gt 0 ] 2>/dev/null; then
-    term_width="${COLUMNS:-}"
+# Terminal width, best signal first. Claude Code passes COLUMNS on every run
+# (2.1.153+) and keeps it current across resizes (2.1.326); the script's
+# stdout is a pipe and it may have no controlling terminal at all, so the
+# tty is second, and bare `tput cols` — a flat 80 under a pipe — is the last
+# guess. The advisor row additionally anchors on line 1's actual rendered
+# width (see format_output), so a wrong width degrades the gap, never the
+# alignment between the two rows.
+term_width="${COLUMNS:-}"
+term_width_source="COLUMNS"
+term_width_trusted=1  # COLUMNS or tty: a real edge
+if ! [ "$term_width" -gt 0 ] 2>/dev/null && [ -e /dev/tty ]; then
+    term_width=$({ stty size </dev/tty; } 2>/dev/null)
+    term_width="${term_width##* }"
+    term_width_source="tty"
 fi
 if ! [ "$term_width" -gt 0 ] 2>/dev/null; then
     term_width=$(tput cols 2>/dev/null || echo 80)
+    term_width_source="tput"
     term_width_trusted=0  # a guess (a pipe answers 80): never clamp to it
 fi
-debug_log "TERM WIDTH: $term_width"
+debug_log "TERM WIDTH: $term_width ($term_width_source)"
 
 # Palette is organized in three lanes so a glance is unambiguous:
 #   STATUS  (green/yellow/red) — pressure ONLY: quota, context, cache, rewrite
@@ -579,533 +667,255 @@ NO_BOLD='\033[22m'      # clears bold AND faint: re-state the voice colour after
 NO_REVERSE='\033[27m'
 RESET='\033[0m'
 
-# Usage quota tracking
+# --- usage from what Claude Code already has ---------------------------------
+#
+# This script makes no network request and never reads a token. Claude Code
+# already receives the account's usage, and leaves it in two places:
+#
+#   stdin            `rate_limits`, on every render: the 5h and 7d numbers from
+#                    the headers of this session's last API response.
+#   .claude.json     `cachedUsageUtilization`: the whole usage reading (per-model
+#                    weekly limits, extra usage) Claude Code took the last time
+#                    someone ran /usage, stamped with its time and account.
+#
+# Both land in usage.cache, which every session, container and ccpace shares.
+# Polling /api/oauth/usage from here was the old way: it spent the account's
+# rate limit on numbers Claude Code had just been told, and a tool that calls
+# with someone else's login is not one Anthropic permits.
 
-oauth_token_expired() {
-    local expires_at="${1:-}"
+SYNC_SECS=60                    # .claude.json is over a megabyte: read it at
+                                # most this often per account, off the render
+REBASE_MIN_DROP_PCT=3           # a fresh reading this far BELOW the cache is a
+                                # reset inside the window; less is rounding, or
+                                # two sessions landing out of order
+USAGE_AGE_MARK_SECS=1800        # past this a number wears its age (`~2h`)
+NOTICE_MAX_AGE_SECS=3600        # past this no projection is built on a 5h or a
+                                # per-model number (it still shows, with its age)
 
-    if [ -z "$expires_at" ] || [ "$expires_at" = "null" ]; then
-        return 1
-    fi
-
-    local expiry
-    expiry=$(printf '%.0f' "$expires_at" 2>/dev/null) || return 1
-
-    # Claude Code stores expiresAt in milliseconds. Accept seconds for older
-    # notes/tools that used second precision.
-    if [ "$expiry" -lt 100000000000 ] 2>/dev/null; then
-        expiry=$((expiry * 1000))
-    fi
-
-    local now_ms="${STATUSLINE_TEST_NOW_MS:-$(($(date +%s) * 1000))}"
-    [ $((now_ms + 300000)) -ge "$expiry" ]
-}
-
-# Node trusts NODE_EXTRA_CA_CERTS in ADDITION to the system store; curl has no
-# additive flag. When the CLI runs behind a trusted mitm proxy (cctrace,
-# corporate TLS inspection), the statusline inherits HTTPS_PROXY but curl
-# rejects the proxy's certificate -> instant HTTP 000 -> persistent !net,
-# while the CLI itself keeps working. Splice the extra cert onto a copy of
-# the system bundle and point --cacert at it. Prints the combined bundle
-# path, or nothing when no extra CA is configured.
-curl_ca_bundle() {
-    [ -n "$NODE_EXTRA_CA_CERTS" ] && [ -r "$NODE_EXTRA_CA_CERTS" ] || return 0
-    local bundle="$CLAUDE_ACCOUNT_DIR/ca-bundle.pem"
-    if [ ! -f "$bundle" ] || [ "$NODE_EXTRA_CA_CERTS" -nt "$bundle" ]; then
-        mkdir -p "$CLAUDE_ACCOUNT_DIR"
-        local sys="" candidate
-        for candidate in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-            [ -r "$candidate" ] && { sys="$candidate"; break; }
-        done
-        local tmp="${bundle}.tmp.$$"
-        if [ -n "$sys" ]; then
-            cat "$sys" "$NODE_EXTRA_CA_CERTS" >"$tmp" 2>/dev/null
-        else
-            cat "$NODE_EXTRA_CA_CERTS" >"$tmp" 2>/dev/null
-        fi
-        mv -f "$tmp" "$bundle" 2>/dev/null || rm -f "$tmp"
-    fi
-    [ -r "$bundle" ] && printf '%s\n' "$bundle"
-}
-
-refresh_oauth_credentials_file() {
-    local cred_file="$1"
-    local refresh_token scope scope_string payload response http_code body
-
-    [ -f "$cred_file" ] || return 1
-
-    refresh_token=$(jq -r '.claudeAiOauth.refreshToken // empty' "$cred_file" 2>/dev/null)
-    [ -n "$refresh_token" ] || return 1
-
-    mkdir -p "$CLAUDE_ACCOUNT_DIR"
-    local lock_file="$CLAUDE_ACCOUNT_DIR/oauth_refresh.lock"
-    # Atomic: two concurrent refreshes are worse than a missed one — with
-    # rotating refresh tokens the loser's grant can invalidate the winner's.
-    acquire_lock "$lock_file" 30 || return 1
-
-    scope_string=$(jq -r '.claudeAiOauth.scopes // [] | join(" ")' "$cred_file" 2>/dev/null)
-    if [ -z "$scope_string" ]; then
-        scope_string="user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
-    fi
-
-    payload=$(jq -n \
-        --arg refresh "$refresh_token" \
-        --arg scope "$scope_string" \
-        '{
-            grant_type:"refresh_token",
-            refresh_token:$refresh,
-            client_id:"9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-            scope:$scope
-        }')
-
-    local ca_bundle
-    ca_bundle=$(curl_ca_bundle)
-    response=$(curl -sS -w "\n%{http_code}" -X POST \
-        "https://platform.claude.com/v1/oauth/token" \
-        -H "Content-Type: application/json" \
-        --data "$payload" \
-        ${ca_bundle:+--cacert "$ca_bundle"} \
-        --max-time 15)
-
-    http_code=$(echo "$response" | tail -1)
-    body=$(echo "$response" | sed '$d')
-    rm -f "$lock_file"
-
-    if [ "$http_code" != "200" ]; then
-        debug_log "refresh_oauth_credentials_file: refresh failed (code: $http_code)"
-        return 1
-    fi
-
-    local access_token new_refresh_token expires_in now_ms expires_at scopes_json tmp_file
-    access_token=$(echo "$body" | jq -r '.access_token // empty' 2>/dev/null)
-    new_refresh_token=$(echo "$body" | jq -r '.refresh_token // empty' 2>/dev/null)
-    expires_in=$(echo "$body" | jq -r '.expires_in // empty' 2>/dev/null)
-    scope=$(echo "$body" | jq -r '.scope // empty' 2>/dev/null)
-
-    [ -n "$access_token" ] || return 1
-    [ -n "$new_refresh_token" ] || new_refresh_token="$refresh_token"
-    [ -n "$expires_in" ] || expires_in=3600
-    [ -n "$scope" ] || scope="$scope_string"
-
-    now_ms="${STATUSLINE_TEST_NOW_MS:-$(($(date +%s) * 1000))}"
-    expires_at=$((now_ms + expires_in * 1000))
-    scopes_json=$(printf '%s' "$scope" | jq -R 'split(" ") | map(select(length > 0))')
-
-    tmp_file="${cred_file}.tmp.$$"
-    jq \
-        --arg access "$access_token" \
-        --arg refresh "$new_refresh_token" \
-        --argjson expires "$expires_at" \
-        --argjson scopes "$scopes_json" \
-        '.claudeAiOauth.accessToken = $access
-         | .claudeAiOauth.refreshToken = $refresh
-         | .claudeAiOauth.expiresAt = $expires
-         | .claudeAiOauth.scopes = $scopes' \
-        "$cred_file" >"$tmp_file" 2>/dev/null || {
-            rm -f "$tmp_file"
-            return 1
-        }
-    chmod 600 "$tmp_file" 2>/dev/null || true
-    mv -f "$tmp_file" "$cred_file"
-
-    debug_log "refresh_oauth_credentials_file: refreshed OAuth token"
-    echo "$access_token"
-}
-
-get_oauth_token() {
-    # 1. Credentials file (Linux, or macOS plaintext fallback)
-    local cred_file="$CLAUDE_HOME/.claude/.credentials.json"
-    debug_log "get_oauth_token: checking $cred_file (CLAUDE_HOME=$CLAUDE_HOME)"
-
-    if [ -f "$cred_file" ]; then
-        local token=$(jq -r '.claudeAiOauth.accessToken // .access_token // empty' "$cred_file" 2>/dev/null)
-        if [ -n "$token" ]; then
-            local expires_at=$(jq -r '.claudeAiOauth.expiresAt // empty' "$cred_file" 2>/dev/null)
-            if oauth_token_expired "$expires_at"; then
-                debug_log "get_oauth_token: credentials token expired, attempting refresh"
-                local refreshed_token
-                refreshed_token=$(refresh_oauth_credentials_file "$cred_file" 2>/dev/null)
-                if [ -n "$refreshed_token" ]; then
-                    debug_log "get_oauth_token: refreshed token from credentials file (${#refreshed_token} chars)"
-                    echo "$refreshed_token"
-                    return 0
-                fi
-                debug_log "get_oauth_token: refresh failed, using existing token"
-            fi
-            debug_log "get_oauth_token: token from credentials file (${#token} chars)"
-            echo "$token"
-            return 0
-        fi
-    fi
-
-    # 2. macOS Keychain — service="Claude Code-credentials", account=$USER
-    if command -v security >/dev/null 2>&1; then
-        local keychain_user="${USER:-$(whoami)}"
-        local service="Claude Code-credentials"
-        debug_log "get_oauth_token: trying macOS Keychain (service=$service account=$keychain_user)"
-
-        local kc_data=$(security find-generic-password -a "$keychain_user" -s "$service" -w 2>/dev/null)
-        if [ -n "$kc_data" ]; then
-            local token=$(echo "$kc_data" | jq -r '.claudeAiOauth.accessToken // .access_token // empty' 2>/dev/null)
-            if [ -n "$token" ]; then
-                debug_log "get_oauth_token: token from macOS Keychain (${#token} chars)"
-                echo "$token"
-                return 0
-            fi
-        fi
-    fi
-
-    debug_log "get_oauth_token: no token found"
-    return 1
-}
-
-get_user_profile() {
-    local token="$1"
-    local profile_cache="$CLAUDE_ACCOUNT_DIR/profile.cache"
-    debug_log "get_user_profile: starting (cache: $profile_cache)"
-
-    if [ -f "$profile_cache" ]; then
-        local age=$(($(date +%s) - $(stat -c %Y "$profile_cache" 2>/dev/null || stat -f %m "$profile_cache" 2>/dev/null || echo 0)))
-        debug_log "get_user_profile: cache exists, age=${age}s"
-        if [ $age -lt 86400 ]; then
-            debug_log "get_user_profile: using cached profile"
-            cat "$profile_cache"
-            return 0
-        fi
-    fi
-
-    # Synchronous fetch: honor the no-network switch (see STATUSLINE_NO_FETCH).
-    if [ -n "${STATUSLINE_NO_FETCH:-}" ]; then
-        [ -f "$profile_cache" ] && cat "$profile_cache"
-        return 0
-    fi
-
-    mkdir -p "$CLAUDE_ACCOUNT_DIR"
-
-    debug_log "get_user_profile: fetching from API..."
-
-    local ca_bundle
-    ca_bundle=$(curl_ca_bundle)
-    local response=$(curl -s -w "\n%{http_code}|%{errormsg}" -X GET \
-        "https://api.anthropic.com/api/oauth/profile" \
-        -H "Authorization: Bearer $token" \
-        -H "anthropic-beta: oauth-2025-04-20" \
-        -H "Accept: application/json, text/plain, */*" \
-        -H "Accept-Encoding: identity" \
-        -H "Content-Type: application/json" \
-        -H "User-Agent: claude-cli/${cli_version:-2.1.207} (external, cli)" \
-        ${ca_bundle:+--cacert "$ca_bundle"} \
-        --max-time 5)
-
-    local status_line=$(echo "$response" | tail -1)
-    local errmsg="${status_line#*|}"
-    [ "$errmsg" = "$status_line" ] && errmsg=""
-    case "$errmsg" in *'%{errormsg}'*) errmsg="" ;; esac
-    local http_code="${status_line%%|*}"
-    local body=$(echo "$response" | sed '$d')
-
-    debug_log "API RESPONSE: HTTP $http_code${errmsg:+ curl: $errmsg}"
-    debug_log "RESPONSE BODY: $body"
-
-    if [ "$http_code" = "200" ]; then
-        echo "$body" >"$profile_cache" 2>/dev/null
-        debug_log "get_user_profile: profile cached successfully"
-        cat "$profile_cache"
-        return 0
+# Claude Code's state file. CLAUDE_CONFIG_DIR moves it.
+claude_state_file() {
+    if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ -f "$CLAUDE_CONFIG_DIR/.claude.json" ]; then
+        printf '%s\n' "$CLAUDE_CONFIG_DIR/.claude.json"
     else
-        debug_log "get_user_profile: API failed (code: $http_code), using cache if available"
-        [ -f "$profile_cache" ] && cat "$profile_cache"
-        return 1
+        printf '%s\n' "$CLAUDE_HOME/.claude.json"
     fi
 }
 
-# --- fetch error state -------------------------------------------------------
-# Failed fetches leave a JSON err file: {at, code, count, cooldown}. Consecutive
-# failures escalate the cooldown (120s -> 240s -> 480s -> 600s cap) instead of
-# retrying into a still-throttled window every fixed 120s — observed live: 23%
-# of usage fetches 429'd in clusters exactly one backoff apart. A server
-# Retry-After (429s carry one) extends the cooldown when it's longer. The err
-# file survives until a fetch SUCCEEDS, so the count keeps escalating across
-# expired cooldowns; success removes it.
+# Is this render's stdin a NEW observation? `rate_limits` is whatever the
+# session's last API response said, so an idle session repeats old numbers for
+# hours and nothing on stdin dates them. The session's cumulative API time does:
+# it moves only when a response has come in. A session seen for the first time
+# has nothing to compare with, so its numbers count as old.
+stdin_is_news() { # stdin_is_news <session_id> <api_duration_ms>
+    local api="${2%%.*}" seen_file="$CLAUDE_CACHE_DIR/${1:-global}_api_seen" prev=""
+    case "$api" in '' | *[!0-9]*) return 1 ;; esac
+    [ -f "$seen_file" ] && read -r prev <"$seen_file" 2>/dev/null
+    [ -n "$prev" ] && [ "$prev" != "$api" ]
+}
 
-record_fetch_error() {
-    local err_file="$1" http_code="$2" retry_after="$3" errmsg="${4:-}"
-    local count=1
-    if [ -f "$err_file" ] && head -c1 "$err_file" 2>/dev/null | grep -q '{'; then
-        local prev=$(jq -r '.count // 0' "$err_file" 2>/dev/null)
-        [ "$prev" -ge 1 ] 2>/dev/null && count=$((prev + 1))
-    fi
-    local cooldown
-    if [ "$count" -ge 4 ]; then
-        cooldown=600
+mark_stdin_seen() { # mark_stdin_seen <session_id> <api_duration_ms>
+    local api="${2%%.*}" seen_file="$CLAUDE_CACHE_DIR/${1:-global}_api_seen" prev=""
+    case "$api" in '' | *[!0-9]*) return 0 ;; esac
+    [ -f "$seen_file" ] && read -r prev <"$seen_file" 2>/dev/null
+    [ "$prev" = "$api" ] && return 0
+    ensure_parent_dir "$seen_file"
+    write_file "$seen_file" "$api"
+}
+
+# tmp + rename: Claude Code cancels renders mid-write, and other sessions and
+# ccpace read these files at any moment.
+write_file() { # write_file <path> <text>
+    local tmp="$1.tmp.$$.$RANDOM"   # pids repeat across containers
+    { printf '%s\n' "$2" >"$tmp" && mv -f "$tmp" "$1"; } 2>/dev/null || { rm -f "$tmp"; return 1; }
+}
+
+# A JSON object from <file> into <var>, `{}` for one that is missing, empty or
+# torn: a file no pass can parse must be one the next pass replaces.
+json_object_v() { # json_object_v <var> <file>
+    local _obj=""
+    [ -f "$2" ] && { _obj=$(jq -c 'select(type == "object")' "$2" 2>/dev/null) || _obj=""; }
+    case "$_obj" in '{'*) ;; *) _obj="{}" ;; esac
+    printf -v "$1" '%s' "$_obj"
+}
+
+# The uuid profile.cache names, into <var>. No exec: every render asks.
+profile_uuid_v() { # profile_uuid_v <var>
+    local _text="" _re='"account":[[:space:]]*\{[^}]*"uuid":[[:space:]]*"([A-Za-z0-9._-]+)"'
+    [ -f "$CLAUDE_ACCOUNT_DIR/profile.cache" ] && { _text=$(<"$CLAUDE_ACCOUNT_DIR/profile.cache"); } 2>/dev/null
+    if [[ "$_text" =~ $_re ]]; then
+        printf -v "$1" '%s' "${BASH_REMATCH[1]}"
     else
-        cooldown=$((120 * (1 << (count - 1))))
+        printf -v "$1" '%s' ""
     fi
-    # Sanitize Retry-After: digits only (old curl without %header{} support
-    # passes the literal format string through; headers can also be dates).
-    case "$retry_after" in *[!0-9]* | '') retry_after="" ;; esac
-    if [ -n "$retry_after" ] && [ "$retry_after" -gt "$cooldown" ] 2>/dev/null; then
-        cooldown="$retry_after"
-    fi
-    debug_log "fetch error: $(basename "$err_file"): code=${http_code:-?} retry_after=${retry_after:-none} consecutive=$count cooldown=${cooldown}s${errmsg:+ msg=$errmsg}"
-    # msg keeps curl's own error text (SSL failure, DNS, refused connection):
-    # code 000 alone is undiagnosable — `cat usage.err` should say why.
-    jq -n -c --argjson at "$(date +%s)" --arg code "${http_code:-}" \
-        --argjson count "$count" --argjson cooldown "$cooldown" \
-        --arg msg "$errmsg" \
-        '{at:$at,code:$code,count:$count,cooldown:$cooldown} + (if $msg != "" then {msg:$msg} else {} end)' >"$err_file" 2>/dev/null
 }
 
-# Seconds of cooldown remaining; 0 = clear to retry. Legacy err files (bare
-# epoch from pre-v0.13.0) get the old fixed 120s window.
-fetch_error_remaining() {
-    local err_file="$1"
-    [ -f "$err_file" ] || { echo 0; return; }
-    local at=0 cooldown=120
-    if head -c1 "$err_file" 2>/dev/null | grep -q '{'; then
-        eval "$(jq -r '@sh "at=\(.at // 0)", @sh "cooldown=\(.cooldown // 120)"' "$err_file" 2>/dev/null)"
-    else
-        at=$(cat "$err_file" 2>/dev/null || echo 0)
-    fi
-    local remaining=$((at + cooldown - $(date +%s)))
-    [ "$remaining" -gt 0 ] 2>/dev/null || remaining=0
-    echo "$remaining"
-}
-
-# Short reason for the stale-data indicator: !429 (rate limited), !auth
-# (401/403), !5xx (server), !net (connection failed). Bare ! when the code
-# is unknown (legacy err file).
-fetch_error_badge() {
-    local err_file="$1"
-    [ -f "$err_file" ] || return
-    local code=""
-    head -c1 "$err_file" 2>/dev/null | grep -q '{' && code=$(jq -r '.code // ""' "$err_file" 2>/dev/null)
-    case "$code" in
-        429)     echo "!429" ;;
-        401|403) echo "!auth" ;;
-        5??)     echo "!5xx" ;;
-        000)     echo "!net" ;;
-        *)       echo "!" ;;
-    esac
-}
-
-# Usage quota is ACCOUNT-scoped (the /api/oauth/usage endpoint returns the
-# same 5h/7d/extra data regardless of session). Cache it once in a shared
-# file so N concurrent sessions share one fetch instead of issuing N
-# redundant calls. session_id is still threaded through for the usage.jsonl
-# snapshot and session-boundary detection.
-fetch_usage_for_session() {
-    local session_id="$1"
-    local stdin_rate_limits="${2:-0}"
-    local cache_file="$CLAUDE_ACCOUNT_DIR/usage.cache"
-    local lock_file="$CLAUDE_ACCOUNT_DIR/usage.lock"
-    local err_file="$CLAUDE_ACCOUNT_DIR/usage.err"
-
-    mkdir -p "$CLAUDE_ACCOUNT_DIR"
-    debug_log "fetch_usage_for_session: session=$session_id (shared usage.cache)"
-
-    if [ -f "$cache_file" ]; then
-        local fetched_at=$(jq -r '.fetched_at // 0' "$cache_file" 2>/dev/null)
-        local five_util=$(jq -r '.five_hour.utilization // 0' "$cache_file" 2>/dev/null)
-        local age=$(($(date +%s) - fetched_at))
-
-        # Adaptive TTL: poll less when quota is low, more when it's hot
-        local five_int=$(printf '%.0f' "$five_util" 2>/dev/null || echo 0)
-        local ttl
-        ttl=$(get_usage_fetch_ttl "$five_int" "$stdin_rate_limits")
-
-        debug_log "fetch_usage_for_session: cache age=${age}s ttl=${ttl}s (5h_util=${five_int}%)"
-        if [ $age -lt $ttl ]; then
-            cat "$cache_file"
-            return 0
+# `~40m`, `~2h`, `~3d` into <var>; empty while the reading is recent, or when
+# nothing says how old it is.
+age_mark_v() { # age_mark_v <var> <epoch of the reading>
+    local secs=$(( ${NOW:-$(date +%s)} - ${2:-0} )) text=""
+    if [ "${2:-0}" -gt 0 ] 2>/dev/null && [ "$secs" -ge "$USAGE_AGE_MARK_SECS" ]; then
+        if [ "$secs" -lt 3600 ]; then text="~$(( secs / 60 ))m"
+        elif [ "$secs" -lt 86400 ]; then text="~$(( secs / 3600 ))h"
+        else text="~$(( secs / 86400 ))d"
         fi
     fi
+    printf -v "$1" '%s' "$text"
+}
 
-    # Escalating cooldown on errors. The err file stays until a success so
-    # consecutive failures keep escalating; only the cooldown gates retries.
-    local err_remaining
-    err_remaining=$(fetch_error_remaining "$err_file")
-    if [ "$err_remaining" -gt 0 ] 2>/dev/null; then
-        debug_log "fetch_usage_for_session: in error cooldown (${err_remaining}s remaining)"
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 0
+# usage.cache as a render would read it — ended windows idle, nothing projected
+# from an old number — for the subcommands, which have no stdin of their own.
+settled_usage() { # settled_usage <usage.cache>
+    advisable_usage "$(merge_stdin_rate_limits "$(<"$1")" "" "" "" "" 0 "${NOW:-$(date +%s)}")"
+}
+
+# A reading minus the numbers too old to reason from. Each part has its own
+# clock, and a ratio or a pace between an hour-old number and a live one would
+# be fluent and wrong. At 100 an old number is still a wall. The 7d stays: it
+# is the reading.
+advisable_usage() { # advisable_usage <usage json>
+    printf '%s' "$1" | jq -c --argjson now "${NOW:-$(date +%s)}" --argjson old "$NOTICE_MAX_AGE_SECS" '
+        def aged($at): ($at | type) == "number" and $at > 0 and $now - $at > $old;
+        (if aged(.five_at // .fetched_at) and (.five_hour.utilization // 0) < 100 and (.five_hour | type) == "object"
+         then .five_hour = {utilization: 0, resets_at: null} else . end)
+        | if aged(.detail_at // .fetched_at) and (.limits | type) == "array"
+          then .limits |= map(select(.kind != "weekly_scoped" or (.percent // 0) >= 100))
+          else . end' 2>/dev/null
+}
+
+# The account's identity, in the shape /api/oauth/profile used to give (ccpace
+# and the forecast read it), built from what Claude Code keeps on disk. The
+# credentials file says which login is live here; a runner can mount another
+# account's credentials over a shared home, so .claude.json's oauthAccount is
+# believed only when it names that same account.
+adopt_claude_identity() { # adopt_claude_identity <uuid> <oauthAccount json|null> <subscription> <tier>
+    local file="$CLAUDE_ACCOUNT_DIR/profile.cache" old new
+    [ -n "$1" ] || return 0
+    json_object_v old "$file"
+    new=$(printf '%s' "$old" | jq -c --arg id "$1" --argjson who "${2:-null}" --arg sub "$3" --arg tier "$4" '
+        def known: with_entries(select(.value != null));
+        (if (.account | type) == "object" and .account.uuid == $id then . else {} end)
+        * (if $who == null then
+              {account: {uuid: $id},
+               organization: (if $sub == "" then {} else {organization_type: "claude_\($sub)"} end)}
+           else
+              {account: ({uuid: $id, email: $who.emailAddress, full_name: $who.fullName,
+                          display_name: $who.displayName,
+                          has_claude_max: ($who.organizationType == "claude_max"),
+                          has_claude_pro: ($who.organizationType == "claude_pro")} | known),
+               organization: ({uuid: $who.organizationUuid, name: $who.organizationName,
+                          organization_type: $who.organizationType, billing_type: $who.billingType,
+                          seat_tier: $who.seatTier,
+                          rate_limit_tier: ($who.userRateLimitTier // $who.organizationRateLimitTier),
+                          has_extra_usage_enabled: $who.hasExtraUsageEnabled,
+                          subscription_created_at: $who.subscriptionCreatedAt,
+                          claude_code_trial_ends_at: $who.claudeCodeTrialEndsAt} | known)}
+           end)
+        * (if $tier == "" then {} else {organization: {rate_limit_tier: $tier}} end)' 2>/dev/null)
+    [ -n "$new" ] && [ "$new" != "$old" ] || return 0
+    write_file "$file" "$new"
+}
+
+# This directory now belongs to another login: drop what the last one left here
+# that would be read as this one's. All of it is rebuilt, and usage.jsonl stays:
+# its rows say whose they are.
+disown_account_dir() { # disown_account_dir <uuid now>
+    local id="$1" was owner cached
+    [ -n "$id" ] || return 0
+    profile_uuid_v was
+    json_object_v cached "$CLAUDE_ACCOUNT_DIR/usage.cache"
+    owner=$(printf '%s' "$cached" | jq -r '.account_uuid // "" | tostring' 2>/dev/null)
+    owner="${owner:-$was}"
+    if [ -n "$owner" ] && [ "$owner" != "$id" ]; then
+        rm -f "$CLAUDE_ACCOUNT_DIR/usage.cache"
     fi
-
-    # Acquire the lock BEFORE the token read: get_oauth_token can take
-    # hundreds of ms (file reads, possibly a refresh round-trip), and N
-    # instances launched together all sat in that gap under the old
-    # check-then-touch, then fetched concurrently — the main source of 429
-    # bursts (each CLI already fires 2 usage requests of its own on boot).
-    if ! acquire_lock "$lock_file" 10; then
-        debug_log "fetch_usage_for_session: lock contended, skip"
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 0
+    if [ -n "$was" ] && [ "$was" != "$id" ]; then
+        debug_log "disown_account_dir: another login; dropped its derived caches"
+        rm -f "$CLAUDE_ACCOUNT_DIR/forecast.cache" "$CLAUDE_ACCOUNT_DIR/week.cache" \
+            "$CLAUDE_ACCOUNT_DIR/seven_seen" "$CLAUDE_ACCOUNT_DIR/stdin_seen"
     fi
+}
 
-    local token=$(get_oauth_token)
-    if [ -z "$token" ]; then
-        debug_log "fetch_usage_for_session: no token available"
-        rm -f "$lock_file"
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 1
-    fi
+# Claude Code's own full reading into usage.cache, when it is newer than the
+# one there. Each window keeps whichever observation is later (stdin usually
+# is); everything else has only this source, and is dated by `detail_at`.
+adopt_claude_usage() { # adopt_claude_usage <uuid> <cachedUsageUtilization json|null> <session_id>
+    local file="$CLAUDE_ACCOUNT_DIR/usage.cache" old new at
+    [ -n "$1" ] && [ "${2:-null}" != null ] || return 0
+    json_object_v old "$file"
+    new=$(printf '%s' "$old" | jq -c --arg id "$1" --argjson use "$2" --argjson now "$NOW" '
+        def at($v): if ($v | type) == "number" then ($v | floor) else 0 end;
+        . as $c
+        | at(($use.fetchedAtMs | numbers) / 1000) as $at
+        | at($c.fetched_at) as $f
+        | at($c.detail_at // (if $c.limits then $f else 0 end)) as $d
+        | def later($key; $when):
+              at($c[$when] // $f) as $w
+              | if $at >= $w or ($c | has($key) | not)
+                then (if $use.utilization | has($key) then {($key): $use.utilization[$key]} else {} end) + {($when): $at}
+                else {($key): $c[$key], ($when): $w} end;
+          if $at <= $d or $at > $now + 300 then empty
+          else $use.utilization + {detail_at: $at, account_uuid: $id}
+             + later("five_hour"; "five_at") + later("seven_day"; "seven_at")
+             + (if $at >= $f then {fetched_at: $at, source: "claude-code"}
+                else {fetched_at: $f, source: ($c.source // null)} end)
+          end' 2>/dev/null)
+    [ -n "$new" ] || return 0
+    new=$(merge_stdin_rate_limits "$new" "" "" "" "" 0 "$NOW")
+    [ -n "$new" ] && write_file "$file" "$new" || return 0
+    at=$(printf '%s' "$2" | jq -r '(.fetchedAtMs // 0) / 1000 | floor' 2>/dev/null)
+    debug_log "adopt_claude_usage: took Claude Code's own reading, $(( NOW - ${at:-NOW} ))s old"
+    log_usage_snapshot "$3" "$(printf '%s' "$2" | jq -c .utilization)" "$at"
+}
 
-    # Headers mirror claude-cli exactly (verified against a cctrace capture
-    # of CLI 2.1.207; see docs/api/oauth-usage.md).
-    local ua="claude-cli/${cli_version:-2.1.207} (external, cli)"
-    local ca_bundle
-    ca_bundle=$(curl_ca_bundle)
-
-    debug_log "fetch_usage_for_session: fetching (User-Agent: $ua)..."
-
-    # %header{retry-after} needs curl >= 7.83, %{errormsg} >= 7.75; older
-    # curl emits the literal format string, which the digit filter in
-    # record_fetch_error and the errmsg sanitizer below discard.
-    local response=$(curl -s -w "\n%{http_code} %header{retry-after}|%{errormsg}" -X GET \
-        "https://api.anthropic.com/api/oauth/usage" \
-        -H "Authorization: Bearer $token" \
-        -H "anthropic-beta: oauth-2025-04-20" \
-        -H "Accept: application/json, text/plain, */*" \
-        -H "Accept-Encoding: identity" \
-        -H "Content-Type: application/json" \
-        -H "User-Agent: $ua" \
-        ${ca_bundle:+--cacert "$ca_bundle"} \
-        --max-time 5)
-
-    local status_line=$(echo "$response" | tail -1)
-    local errmsg="${status_line#*|}"
-    [ "$errmsg" = "$status_line" ] && errmsg=""
-    case "$errmsg" in *'%{errormsg}'*) errmsg="" ;; esac
-    status_line="${status_line%%|*}"
-    local http_code="${status_line%% *}"
-    local retry_after="${status_line#* }"
-    [ "$retry_after" = "$status_line" ] && retry_after=""
-    local body=$(echo "$response" | sed '$d')
-
-    rm -f "$lock_file"
-
-    debug_log "API RESPONSE: HTTP $http_code${retry_after:+ (retry-after: $retry_after)}${errmsg:+ curl: $errmsg}"
-    debug_log "RESPONSE BODY: $body"
-
-    if [ "$http_code" = "200" ]; then
-        debug_log "fetch_usage_for_session: success"
-        debug_log "USAGE DATA: five_hour=$(echo "$body" | jq -r '.five_hour.utilization // "N/A"') seven_day=$(echo "$body" | jq -r '.seven_day.utilization // "N/A"')"
-        local tmp_cache="${cache_file}.tmp.$$"
-        echo "$body" | jq --arg ts "$(date +%s)" '. + {fetched_at: ($ts|tonumber)}' >"$tmp_cache" 2>/dev/null
-        mv -f "$tmp_cache" "$cache_file"
-        rm -f "$err_file"
-        cat "$cache_file"
-        log_usage_snapshot "$session_id" "$body" "$token"
-        # Hourly-gated internally; piggybacks on the TTL-gated fetch path so
-        # renders never pay the history scan.
+# The background pass: everything that would be too slow for a render. One per
+# account per SYNC_SECS however many sessions and containers share the store —
+# the stamp says when, the lock says who, and the stamp is read again under the
+# lock because the last holder may have just finished the work. Local files
+# only, so the worst a broken lock can cost is doing the same work twice.
+sync_claude_state() { # sync_claude_state <session_id> <uuid> <subscription> <tier> <usage json>
+    local stamp="$CLAUDE_ACCOUNT_DIR/sync.stamp" lock="$CLAUDE_ACCOUNT_DIR/sync.lock" last=0
+    mkdir -p "$CLAUDE_ACCOUNT_DIR" 2>/dev/null
+    acquire_lock "$lock" 120 || return 0
+    read_clock
+    [ -f "$stamp" ] && read -r last <"$stamp" 2>/dev/null
+    case "$last" in '' | *[!0-9]*) last=0 ;; esac
+    if [ $(( NOW - last )) -ge "$SYNC_SECS" ]; then
+        write_file "$stamp" "$NOW"
+        local state picked id login="$2"
+        state=$(claude_state_file)
+        # A tag names one account. When its credentials do not say which, only
+        # the profile already here does: .claude.json may be a sibling's.
+        [ -z "$login" ] && [ -n "${ACCOUNT_TAG:-}" ] && profile_uuid_v login
+        # What belongs to another account never leaves this jq.
+        [ -f "$state" ] && picked=$(jq -c --arg u "$login" --arg tag "${ACCOUNT_TAG:-}" '
+            (.oauthAccount // {}) as $o
+            | (if $u != "" or $tag != "" then $u else ($o.accountUuid // "" | tostring) end) as $id
+            | ($id, (if $id != "" and $o.accountUuid == $id then $o else null end),
+               ((.cachedUsageUtilization
+                 | select(type == "object" and .accountUuid == $id and (.utilization | type) == "object")) // null))
+            ' "$state" 2>/dev/null)
+        local who=null use=null
+        { read -r id; read -r who; read -r use; } <<<"${picked:-}" || true
+        id="${id//\"/}"
+        id="${id:-$login}"
+        disown_account_dir "$id"
+        adopt_claude_identity "$id" "${who:-null}" "$3" "$4"
+        adopt_claude_usage "$id" "${use:-null}" "$1"
         build_seven_day_profile
-        return 0
-    else
-        record_fetch_error "$err_file" "$http_code" "$retry_after" "$errmsg"
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 1
+        # The cells only when the row can draw: with --week off (the default)
+        # nothing reads week.cache.
+        [ "${week_display_mode:-off}" = off ] || refresh_week_cache "$5"
+        prune_store
     fi
-}
-
-get_cached_org_uuid() {
-    local profile_cache="$CLAUDE_ACCOUNT_DIR/profile.cache"
-    if [ -f "$profile_cache" ]; then
-        jq -r '.organization.uuid // empty' "$profile_cache" 2>/dev/null
-    fi
-}
-
-fetch_prepaid_balance() {
-    local org_uuid="$1"
-    local cache_file="$CLAUDE_ACCOUNT_DIR/prepaid_credits.cache"
-    local lock_file="$CLAUDE_ACCOUNT_DIR/prepaid_credits.lock"
-    local err_file="$CLAUDE_ACCOUNT_DIR/prepaid_credits.err"
-
-    [ -n "$org_uuid" ] || return 1
-
-    mkdir -p "$CLAUDE_ACCOUNT_DIR"
-    debug_log "fetch_prepaid_balance: org=$org_uuid"
-
-    if [ -f "$cache_file" ]; then
-        local fetched_at=$(jq -r '.fetched_at // 0' "$cache_file" 2>/dev/null)
-        local age=$(($(date +%s) - fetched_at))
-        if [ $age -lt 300 ]; then
-            cat "$cache_file"
-            return 0
-        fi
-    fi
-
-    local err_remaining
-    err_remaining=$(fetch_error_remaining "$err_file")
-    if [ "$err_remaining" -gt 0 ] 2>/dev/null; then
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 0
-    fi
-
-    # Same atomic-acquire-before-token-read as fetch_usage_for_session.
-    if ! acquire_lock "$lock_file" 10; then
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 0
-    fi
-
-    local token=$(get_oauth_token)
-    if [ -z "$token" ]; then
-        debug_log "fetch_prepaid_balance: no token available"
-        rm -f "$lock_file"
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 1
-    fi
-
-    local ua="claude-cli/${cli_version:-2.1.207} (external, cli)"
-    local ca_bundle
-    ca_bundle=$(curl_ca_bundle)
-    local response=$(curl -s -w "\n%{http_code} %header{retry-after}|%{errormsg}" -X GET \
-        "https://api.anthropic.com/api/oauth/organizations/${org_uuid}/prepaid/credits" \
-        -H "Authorization: Bearer $token" \
-        -H "anthropic-beta: oauth-2025-04-20" \
-        -H "Accept: application/json, text/plain, */*" \
-        -H "Accept-Encoding: identity" \
-        -H "Content-Type: application/json" \
-        -H "User-Agent: $ua" \
-        -H "x-organization-uuid: $org_uuid" \
-        ${ca_bundle:+--cacert "$ca_bundle"} \
-        --max-time 5)
-
-    local status_line=$(echo "$response" | tail -1)
-    local errmsg="${status_line#*|}"
-    [ "$errmsg" = "$status_line" ] && errmsg=""
-    case "$errmsg" in *'%{errormsg}'*) errmsg="" ;; esac
-    status_line="${status_line%%|*}"
-    local http_code="${status_line%% *}"
-    local retry_after="${status_line#* }"
-    [ "$retry_after" = "$status_line" ] && retry_after=""
-    local body=$(echo "$response" | sed '$d')
-
-    rm -f "$lock_file"
-
-    debug_log "PREPAID API RESPONSE: HTTP $http_code${retry_after:+ (retry-after: $retry_after)}${errmsg:+ curl: $errmsg}"
-    debug_log "PREPAID RESPONSE BODY: $body"
-
-    if [ "$http_code" = "200" ]; then
-        local tmp_cache="${cache_file}.tmp.$$"
-        echo "$body" | jq --arg ts "$(date +%s)" '. + {fetched_at: ($ts|tonumber)}' >"$tmp_cache" 2>/dev/null
-        mv -f "$tmp_cache" "$cache_file"
-        rm -f "$err_file"
-        cat "$cache_file"
-        return 0
-    else
-        record_fetch_error "$err_file" "$http_code" "$retry_after" "$errmsg"
-        [ -f "$cache_file" ] && cat "$cache_file"
-        return 1
-    fi
+    rm -f "$lock"
 }
 
 # Claude Code hands 5h/7d (`rate_limits`) to the statusline on every render.
-# Those are free observations — the same numbers the API fetch logs, at the
-# session's own cadence, with no request behind them. Log one whenever the
-# pair changes (account-wide dedupe, >= STDIN_LOG_MIN_SECS apart), shaped
-# like a fetched sample (`source: "stdin"`) so the ledger, the forecast and
-# ccpace read them as history without knowing the difference. Never rebuilds
-# the weekday profile: that stays on the fetch path.
+# A fresh one (stdin_is_news) is an observation of the account. Log one
+# whenever the pair changes (account-wide dedupe, >= STDIN_LOG_MIN_SECS
+# apart), in the shape of a full reading (`source: "stdin"`) so the ledger,
+# the forecast and ccpace read them as one history. Never rebuilds the weekday
+# profile: that is the background pass's work.
 STDIN_LOG_MIN_SECS=60
 session_telemetry_json() {
     [ -n "${cost_usd:-}" ] || [ -n "${ctx_total_in:-}" ] || return 0
@@ -1134,14 +944,26 @@ session_telemetry_json() {
 
 log_stdin_snapshot() {
     local session_id="$1" fp="$2" fr="$3" sp="$4" sr="$5"
-    [ -n "$fp" ] && [ -n "$fr" ] && [ -n "$sp" ] || return 0
+    # A pair is a 5h window plus the 7d, or the 7d alone: 2.1.337 sends no
+    # five_hour at all for whole sessions (every fable payload measured), and
+    # refusing those left one stdin sample in a week. The 7d-only row logs
+    # five_hour null — no window, which readers place on the period's 5h
+    # grid by timestamp — and needs its reset to be placeable at all.
+    [ -n "$sp" ] || return 0
+    if [ -n "$fp" ]; then
+        [ -n "$fr" ] || return 0
+    else
+        [ -n "$sr" ] || return 0
+    fi
     local now seen_file last_pair last_at
-    now=$(date +%s)
+    now=${NOW:-$(date +%s)}
     seen_file="$CLAUDE_ACCOUNT_DIR/stdin_seen"
     last_pair=""; last_at=0
     [ -f "$seen_file" ] && read -r last_pair last_at <"$seen_file" 2>/dev/null
-    local pair
-    pair=$(printf '%.0f|%.0f' "$fp" "$sp" 2>/dev/null) || return 0
+    case "$last_at" in '' | *[!0-9]*) last_at=0 ;; esac
+    local pair five_key="-"
+    [ -n "$fp" ] && { five_key=$(printf '%.0f' "$fp" 2>/dev/null) || return 0; }
+    pair="$five_key|$(printf '%.0f' "$sp" 2>/dev/null)" || return 0
     [ "$pair" = "$last_pair" ] && return 0
     # rate_limits are per SESSION: an idle session keeps reporting the numbers
     # it last saw, so a stdin pair can sit behind the account's real state
@@ -1155,19 +977,29 @@ log_stdin_snapshot() {
     # needs no cache: a window whose reset is already behind us cannot be
     # the current one. 300 s of slack covers clock skew at the boundary.
     local fe_now se_now
-    fe_now=$(_epoch_from_ts "$fr")
-    [ -n "$fe_now" ] && [ $(( fe_now - now )) -gt -300 ] 2>/dev/null || return 0
+    if [ -n "$fp" ]; then
+        fe_now=$(_epoch_from_ts "$fr")
+        [ -n "$fe_now" ] && [ $(( fe_now - now )) -gt -300 ] 2>/dev/null || return 0
+    fi
     if [ -n "$sr" ]; then
         se_now=$(_epoch_from_ts "$sr")
         [ -n "$se_now" ] && [ $(( se_now - now )) -gt -300 ] 2>/dev/null || return 0
     fi
 
-    local uc="$CLAUDE_ACCOUNT_DIR/usage.cache"
+    local uc="$CLAUDE_ACCOUNT_DIR/usage.cache" five_unsaid=0
+    # A logged five_hour null says "this plan has no 5h cap" to every reader.
+    # Stdin leaving the window out does not say that, and a cached number is
+    # not a reading taken now: unless the account is known to have no cap, the
+    # row leaves the key out, "not reported".
+    [ -z "$fp" ] && five_unsaid=1
     if [ -f "$uc" ]; then
-        local c5p c5r c7p c7r fe0 ce0
-        eval "$(jq -r '@sh "c5p=\(.five_hour.utilization // "")", @sh "c5r=\(.five_hour.resets_at // "")",
-                       @sh "c7p=\(.seven_day.utilization // "")", @sh "c7r=\(.seven_day.resets_at // "")"' "$uc" 2>/dev/null)"
-        fe0=$(_epoch_from_ts "$fr"); ce0=$(_epoch_from_ts "$c5r")
+        local c5p c5r c7p c7r c5t fe0 ce0
+        eval "$(jq -r '@sh "c5p=\(.five_hour.utilization // "" | tonumber? // "" | tostring)", @sh "c5r=\(.five_hour.resets_at // "" | tostring)",
+                       @sh "c7p=\(.seven_day.utilization // "" | tonumber? // "" | tostring)", @sh "c7r=\(.seven_day.resets_at // "" | tostring)",
+                       @sh "c5t=\(if has("five_hour") then (.five_hour | type) else "absent" end | tostring)"' "$uc" 2>/dev/null)"
+        [ "$c5t" = null ] && five_unsaid=0
+        fe0=""; ce0=""
+        [ -n "$fp" ] && { fe0=$(_epoch_from_ts "$fr"); ce0=$(_epoch_from_ts "$c5r"); }
         if [ -n "$c5p" ] && [ -n "$fe0" ] && [ -n "$ce0" ]; then
             # older window than the cache: stale by construction, drop it
             [ $(( ce0 - fe0 )) -ge 300 ] 2>/dev/null && return 0
@@ -1189,17 +1021,23 @@ log_stdin_snapshot() {
         fi
     fi
     [ $((now - ${last_at:-0})) -lt "$STDIN_LOG_MIN_SECS" ] 2>/dev/null && return 0
-    local fe se fiso siso
-    fe=$(_epoch_from_ts "$fr"); [ -n "$fe" ] || return 0
-    fiso=$(TZ=UTC _fmt_epoch "$fe" '%Y-%m-%dT%H:%M:%SZ')
+    local fe se fiso="" siso
+    if [ -n "$fp" ]; then
+        fe=$(_epoch_from_ts "$fr"); [ -n "$fe" ] || return 0
+        fiso=$(_iso_utc "$fe")
+    fi
     siso=""
     if [ -n "$sr" ]; then
-        se=$(_epoch_from_ts "$sr"); [ -n "$se" ] && siso=$(TZ=UTC _fmt_epoch "$se" '%Y-%m-%dT%H:%M:%SZ')
+        se=$(_epoch_from_ts "$sr"); [ -n "$se" ] && siso=$(_iso_utc "$se")
     fi
     local uuid="" email=""
     if [ -f "$CLAUDE_ACCOUNT_DIR/profile.cache" ]; then
-        eval "$(jq -r '@sh "uuid=\(.account.uuid // "")", @sh "email=\(.account.email // "")"' \
+        eval "$(jq -r '@sh "uuid=\(.account.uuid // "" | tostring)", @sh "email=\(.account.email // "" | tostring)"' \
             "$CLAUDE_ACCOUNT_DIR/profile.cache" 2>/dev/null)"
+    fi
+    # the live login outranks a profile written under an earlier one
+    if [ -n "${account_uuid:-}" ] && [ "$uuid" != "$account_uuid" ]; then
+        uuid="$account_uuid" email=""
     fi
     mkdir -p "$CLAUDE_ACCOUNT_DIR"
     local usage_log="$CLAUDE_ACCOUNT_DIR/usage.jsonl"
@@ -1207,22 +1045,23 @@ log_stdin_snapshot() {
     local sess=""
     sess=$(session_telemetry_json) || true; [ -n "$sess" ] || sess=null
     jq -nc --arg sid "$session_id" --argjson ts "$now" --arg model "${model_id:-}" \
-        --argjson fp "$fp" --arg fr "$fiso" --argjson sp "$sp" --arg sr "$siso" \
+        --argjson fp "${fp:-null}" --argjson unsaid "$five_unsaid" --arg fr "$fiso" --argjson sp "$sp" --arg sr "$siso" \
         --arg uuid "$uuid" --arg email "$email" --argjson sess "$sess" \
         '{type:"usage", source:"stdin", session_id:$sid, timestamp:$ts,
           user:{email:$email, uuid:$uuid},
-          five_hour:{utilization:$fp, resets_at:$fr},
+          five_hour:(if $fp == null then null else {utilization:$fp, resets_at:$fr} end),
           seven_day:{utilization:$sp, resets_at:(if $sr == "" then null else $sr end)},
           model:(if $model == "" then null else $model end),
-          session:$sess}' >>"$usage_log" 2>/dev/null \
-        && printf '%s %s\n' "$pair" "$now" >"$seen_file.tmp.$$" && mv -f "$seen_file.tmp.$$" "$seen_file"
-    debug_log "log_stdin_snapshot: logged 5h=$fp 7d=$sp"
+          session:$sess} | if $unsaid == 1 then del(.five_hour) else . end' >>"$usage_log" 2>/dev/null \
+        && write_file "$seen_file" "$pair $now"
+    debug_log "log_stdin_snapshot: logged 5h=${fp:-none} 7d=$sp"
 }
 
+# One full reading into the log, dated when Claude Code took it (arg 3).
 log_usage_snapshot() {
     local session_id="$1"
     local usage_data="$2"
-    local token="$3"
+    local at="${3:-${NOW:-$(date +%s)}}"
 
     mkdir -p "$CLAUDE_ACCOUNT_DIR"
     local usage_log="$CLAUDE_ACCOUNT_DIR/usage.jsonl"
@@ -1231,41 +1070,21 @@ log_usage_snapshot() {
 
     detect_session_boundary "$session_id" "$usage_data"
 
-    local user_email=""
-    local user_name=""
-    local user_uuid=""
-    local user_display_name=""
-    local has_claude_pro="false"
-    local has_claude_max="false"
-    local org_name=""
-    local org_type=""
-    local billing_type=""
-    local rate_limit_tier=""
-
-    if [ -n "$token" ]; then
-        debug_log "log_usage_snapshot: fetching user profile..."
-        local profile=$(get_user_profile "$token")
-        if [ -n "$profile" ]; then
-            debug_log "log_usage_snapshot: profile received: ${profile:0:100}..."
-            eval "$(echo "$profile" | jq -r '
-                @sh "user_email=\(.account.email // .email // "")",
-                @sh "user_name=\(.account.full_name // .account.display_name // .name // "")",
-                @sh "user_uuid=\(.account.uuid // "")",
-                @sh "user_display_name=\(.account.display_name // "")",
-                @sh "has_claude_pro=\(.account.has_claude_pro // false)",
-                @sh "has_claude_max=\(.account.has_claude_max // false)",
-                @sh "org_name=\(.organization.name // "")",
-                @sh "org_type=\(.organization.organization_type // "")",
-                @sh "billing_type=\(.organization.billing_type // "")",
-                @sh "rate_limit_tier=\(.organization.rate_limit_tier // "")"
-            ' 2>/dev/null)"
-            debug_log "log_usage_snapshot: extracted email='$user_email' name='$user_name' uuid='$user_uuid' pro='$has_claude_pro' max='$has_claude_max'"
-        else
-            debug_log "log_usage_snapshot: no profile data returned"
-        fi
-    else
-        debug_log "log_usage_snapshot: no token provided"
-    fi
+    local user_email="" user_name="" user_uuid="" user_display_name=""
+    local has_claude_pro="false" has_claude_max="false"
+    local org_name="" org_type="" billing_type="" rate_limit_tier=""
+    [ -f "$CLAUDE_ACCOUNT_DIR/profile.cache" ] && eval "$(jq -r '
+        @sh "user_email=\(.account.email // .email // "" | tostring)",
+        @sh "user_name=\(.account.full_name // .account.display_name // .name // "" | tostring)",
+        @sh "user_uuid=\(.account.uuid // "" | tostring)",
+        @sh "user_display_name=\(.account.display_name // "" | tostring)",
+        @sh "has_claude_pro=\(.account.has_claude_pro // false | tostring)",
+        @sh "has_claude_max=\(.account.has_claude_max // false | tostring)",
+        @sh "org_name=\(.organization.name // "" | tostring)",
+        @sh "org_type=\(.organization.organization_type // "" | tostring)",
+        @sh "billing_type=\(.organization.billing_type // "" | tostring)",
+        @sh "rate_limit_tier=\(.organization.rate_limit_tier // "" | tostring)"
+    ' "$CLAUDE_ACCOUNT_DIR/profile.cache" 2>/dev/null)"
 
     # Calibration seed: the learned walk's end-of-week projection AT SAMPLE
     # TIME. When this window later closes, `report` can compare what we
@@ -1278,15 +1097,11 @@ log_usage_snapshot() {
         [ -n "$_s_secs" ] && read -r _ predicted_end <<<"$(_seven_day_walk "$_s_util" "$_s_secs")"
     fi
 
-    local sess=""
-    sess=$(session_telemetry_json) || true; [ -n "$sess" ] || sess=null
-
     echo "$usage_data" | jq -c \
         --arg sid "$session_id" \
-        --arg ts "$(date +%s)" \
+        --arg ts "$at" \
         --arg model "${model_id:-}" \
         --arg pend "${predicted_end:-}" \
-        --argjson sess "$sess" \
         --arg email "$user_email" \
         --arg name "$user_name" \
         --arg uuid "$user_uuid" \
@@ -1299,6 +1114,7 @@ log_usage_snapshot() {
         --arg rate_limit "$rate_limit_tier" \
         '{
             type:"usage",
+            source:"claude-code",
             session_id:$sid,
             timestamp:($ts|tonumber),
             user: {
@@ -1324,7 +1140,7 @@ log_usage_snapshot() {
             limits:(.limits // []),
             model:($model | if . == "" then null else . end),
             predicted_end:($pend | if . == "" then null else tonumber end),
-            session:$sess
+            session:null
         }' \
         >>"$usage_log" 2>/dev/null
 }
@@ -1338,7 +1154,7 @@ detect_session_boundary() {
     local current_seven_day_reset=$(echo "$usage_data" | jq -r '.seven_day.resets_at // empty' 2>/dev/null)
 
     _emit_session_start() {
-        jq -n -c --arg sid "$session_id" --arg ts "$(date +%s)" \
+        jq -n -c --arg sid "$session_id" --arg ts "${NOW:-$(date +%s)}" \
             --arg fh "$current_five_hour_reset" --arg sd "$current_seven_day_reset" \
             '{type:"session_start",session_id:$sid,timestamp:($ts|tonumber),
               five_hour_window_end:$fh,seven_day_window_end:$sd}' \
@@ -1355,7 +1171,7 @@ detect_session_boundary() {
     # bounded tail keeps this off the whole-log path.
     local last_entry
     last_entry=$(tail -n 200 "$usage_log" 2>/dev/null \
-        | jq -c 'select((.five_hour.resets_at // .data.five_hour.resets_at // "") != "")' 2>/dev/null | tail -1)
+        | jq -R -c 'fromjson? | objects | select((.five_hour.resets_at // .data.five_hour.resets_at // "") != "")' 2>/dev/null | tail -1)
     if [ -z "$last_entry" ]; then
         _emit_session_start
         return 0
@@ -1379,7 +1195,7 @@ detect_session_boundary() {
     [ $(( cur_e - last_e )) -ge 300 ] 2>/dev/null || return 0
 
     if [ -n "$last_session_id" ] && [ "$last_session_id" != "$session_id" ]; then
-        jq -n -c --arg sid "$last_session_id" --arg ts "$(date +%s)" \
+        jq -n -c --arg sid "$last_session_id" --arg ts "${NOW:-$(date +%s)}" \
             '{type:"session_end",session_id:$sid,timestamp:($ts|tonumber)}' \
             >>"$usage_log" 2>/dev/null
     fi
@@ -1451,7 +1267,7 @@ get_cache_health() {
     local prev_ttl_class=""
     local last_active_at=""
     local break_at=0 break_tokens=0
-    local now_epoch="${STATUSLINE_TEST_NOW_EPOCH:-$(date +%s)}"
+    local now_epoch="${STATUSLINE_TEST_NOW_EPOCH:-${NOW:-$(date +%s)}}"
 
     if [ -n "$ttl_class" ] && [ "$ttl_class" != "5m" ] && [ "$ttl_class" != "1h" ]; then
         ttl_class=""
@@ -1464,19 +1280,20 @@ get_cache_health() {
     fi
 
     if [ -n "$state_file" ] && [ -f "$state_file" ]; then
-        if jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
-            eval "$(jq -r '
-                @sh "prev_cache_read=\(.cache_read // "")",
-                @sh "prev_cache_creation=\(.cache_creation // "")",
-                @sh "prev_ttl_class=\(.ttl_class // "")",
-                @sh "last_active_at=\(.last_active_at // "")",
-                @sh "break_at=\(.break_at // 0)",
-                @sh "break_tokens=\(.break_tokens // 0)"
-            ' "$state_file" 2>/dev/null)"
-        else
-            prev_cache_read=$(cat "$state_file" 2>/dev/null)
-            [[ "$prev_cache_read" =~ ^[0-9]+$ ]] || prev_cache_read=""
-        fi
+        # One read for both shapes: the JSON object, or the pre-JSON file
+        # that held a bare cache_read count.
+        eval "$(jq -r '
+            if type == "object" then
+                @sh "prev_cache_read=\(.cache_read // "" | tonumber? // "" | tostring)",
+                @sh "prev_cache_creation=\(.cache_creation // "" | tonumber? // "" | tostring)",
+                @sh "prev_ttl_class=\(.ttl_class // "" | tostring)",
+                @sh "last_active_at=\(.last_active_at // "" | tonumber? // "" | tostring)",
+                @sh "break_at=\(.break_at // 0 | tonumber? // 0 | tostring)",
+                @sh "break_tokens=\(.break_tokens // 0 | tonumber? // 0 | tostring)"
+            elif type == "number" then @sh "prev_cache_read=\(. | tostring)"
+            else empty end
+        ' "$state_file" 2>/dev/null)"
+        [[ "$prev_cache_read" =~ ^[0-9]+$ ]] || prev_cache_read=""
     fi
 
     [ -z "$ttl_class" ] && ttl_class="$prev_ttl_class"
@@ -1535,28 +1352,21 @@ get_cache_health() {
     fi
 
     if [ -n "$state_file" ]; then
-        mkdir -p "$(dirname "$state_file")" 2>/dev/null
-        local tmp_state="${state_file}.tmp.$$"
-        jq -n -c \
-            --argjson cache_read "$cache_read" \
-            --argjson cache_creation "$cache_creation" \
-            --argjson uncached "$uncached" \
-            --arg ttl "$ttl_class" \
-            --argjson last_active "${last_active_at:-0}" \
-            --argjson break_at "${break_at:-0}" \
-            --argjson break_tokens "${break_tokens:-0}" \
-            --argjson updated_at "$now_epoch" \
-            '{
-                cache_read: $cache_read,
-                cache_creation: $cache_creation,
-                uncached: $uncached,
-                ttl_class: (if $ttl == "" then null else $ttl end),
-                last_active_at: (if $last_active > 0 then $last_active else null end),
-                break_at: (if $break_at > 0 then $break_at else null end),
-                break_tokens: (if $break_tokens > 0 then $break_tokens else null end),
-                updated_at: $updated_at
-            }' > "$tmp_state" 2>/dev/null && mv -f "$tmp_state" "$state_file" 2>/dev/null
-        rm -f "$tmp_state" 2>/dev/null
+        ensure_parent_dir "$state_file"
+        local tmp_state="${state_file}.tmp.$$" j_read j_creation j_uncached j_active j_break_at j_break_tokens j_now
+        json_int_v j_read "$cache_read"
+        json_int_v j_creation "$cache_creation"
+        json_int_v j_uncached "$uncached"
+        json_int_v j_active "${last_active_at:-0}" pos
+        json_int_v j_break_at "${break_at:-0}" pos
+        json_int_v j_break_tokens "${break_tokens:-0}" pos
+        json_int_v j_now "$now_epoch"
+        local j_ttl=null
+        case "$ttl_class" in 5m | 1h) j_ttl="\"$ttl_class\"" ;; esac
+        printf '{"cache_read":%s,"cache_creation":%s,"uncached":%s,"ttl_class":%s,"last_active_at":%s,"break_at":%s,"break_tokens":%s,"updated_at":%s}\n' \
+            "$j_read" "$j_creation" "$j_uncached" "$j_ttl" "$j_active" "$j_break_at" \
+            "$j_break_tokens" "$j_now" >"$tmp_state" 2>/dev/null \
+            && mv -f "$tmp_state" "$state_file" 2>/dev/null || rm -f "$tmp_state" 2>/dev/null
     fi
 
     echo "${state}|${ttl_class}|${last_active_at}|${break_tokens}"
@@ -1583,7 +1393,7 @@ get_cache_health_cli() {
     local cache_read="${1:-0}" cache_creation="${2:-0}" state_file="${3:-}"
     local ttl_class="${4:-}" expires_at="${5:-}" misses="${6:-0}" rebuilds="${7:-0}"
     local miss_recache="${8:-0}" last_miss_at="${9:-}"
-    local now_epoch="${STATUSLINE_TEST_NOW_EPOCH:-$(date +%s)}"
+    local now_epoch="${STATUSLINE_TEST_NOW_EPOCH:-${NOW:-$(date +%s)}}"
 
     cache_read=$(printf '%.0f' "${cache_read:-0}" 2>/dev/null) || cache_read=0
     cache_creation=$(printf '%.0f' "${cache_creation:-0}" 2>/dev/null) || cache_creation=0
@@ -1599,14 +1409,16 @@ get_cache_health_cli() {
 
     local prev_misses="" prev_rebuilds="" prev_miss_recache="" last_active_at=""
     local break_at=0 break_tokens=0
-    if [ -n "$state_file" ] && [ -f "$state_file" ] && jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
+    if [ -n "$state_file" ] && [ -f "$state_file" ]; then
         eval "$(jq -r '
-            @sh "prev_misses=\(.pc_misses // "")",
-            @sh "prev_rebuilds=\(.pc_rebuilds // "")",
-            @sh "prev_miss_recache=\(.pc_miss_recache // "")",
-            @sh "last_active_at=\(.last_active_at // "")",
-            @sh "break_at=\(.break_at // 0)",
-            @sh "break_tokens=\(.break_tokens // 0)"
+            if type != "object" then empty else
+            @sh "prev_misses=\(.pc_misses // "" | tonumber? // "" | tostring)",
+            @sh "prev_rebuilds=\(.pc_rebuilds // "" | tonumber? // "" | tostring)",
+            @sh "prev_miss_recache=\(.pc_miss_recache // "" | tonumber? // "" | tostring)",
+            @sh "last_active_at=\(.last_active_at // "" | tonumber? // "" | tostring)",
+            @sh "break_at=\(.break_at // 0 | tonumber? // 0 | tostring)",
+            @sh "break_tokens=\(.break_tokens // 0 | tonumber? // 0 | tostring)"
+            end
         ' "$state_file" 2>/dev/null)"
     fi
 
@@ -1646,32 +1458,23 @@ get_cache_health_cli() {
     fi
 
     if [ -n "$state_file" ]; then
-        mkdir -p "$(dirname "$state_file")" 2>/dev/null
-        local tmp_state="${state_file}.tmp.$$"
-        jq -n -c \
-            --argjson cache_read "$cache_read" \
-            --argjson cache_creation "$cache_creation" \
-            --arg ttl "$ttl_class" \
-            --argjson last_active "${last_active_at:-0}" \
-            --argjson break_at "${break_at:-0}" \
-            --argjson break_tokens "${break_tokens:-0}" \
-            --argjson misses "$misses" \
-            --argjson rebuilds "$rebuilds" \
-            --argjson miss_recache "$miss_recache" \
-            --argjson updated_at "$now_epoch" \
-            '{
-                cache_read: $cache_read,
-                cache_creation: $cache_creation,
-                ttl_class: (if $ttl == "" then null else $ttl end),
-                last_active_at: (if $last_active > 0 then $last_active else null end),
-                break_at: (if $break_at > 0 then $break_at else null end),
-                break_tokens: (if $break_tokens > 0 then $break_tokens else null end),
-                pc_misses: $misses,
-                pc_rebuilds: $rebuilds,
-                pc_miss_recache: $miss_recache,
-                updated_at: $updated_at
-            }' > "$tmp_state" 2>/dev/null && mv -f "$tmp_state" "$state_file" 2>/dev/null
-        rm -f "$tmp_state" 2>/dev/null
+        ensure_parent_dir "$state_file"
+        local tmp_state="${state_file}.tmp.$$" j_ttl=null
+        local j_read j_creation j_active j_break_at j_break_tokens j_misses j_rebuilds j_recache j_now
+        json_int_v j_read "$cache_read"
+        json_int_v j_creation "$cache_creation"
+        json_int_v j_active "${last_active_at:-0}" pos
+        json_int_v j_break_at "${break_at:-0}" pos
+        json_int_v j_break_tokens "${break_tokens:-0}" pos
+        json_int_v j_misses "$misses"
+        json_int_v j_rebuilds "$rebuilds"
+        json_int_v j_recache "$miss_recache"
+        json_int_v j_now "$now_epoch"
+        case "$ttl_class" in 5m | 1h) j_ttl="\"$ttl_class\"" ;; esac
+        printf '{"cache_read":%s,"cache_creation":%s,"ttl_class":%s,"last_active_at":%s,"break_at":%s,"break_tokens":%s,"pc_misses":%s,"pc_rebuilds":%s,"pc_miss_recache":%s,"updated_at":%s}\n' \
+            "$j_read" "$j_creation" "$j_ttl" "$j_active" "$j_break_at" "$j_break_tokens" \
+            "$j_misses" "$j_rebuilds" "$j_recache" "$j_now" >"$tmp_state" 2>/dev/null \
+            && mv -f "$tmp_state" "$state_file" 2>/dev/null || rm -f "$tmp_state" 2>/dev/null
     fi
 
     echo "${state}|${ttl_class}|${last_active_at}|${break_tokens}"
@@ -1696,15 +1499,36 @@ infer_cache_ttl_class() {
     echo ""
 }
 
-# Portable date helpers. GNU `date -d` does not exist on BSD/macOS (a supported
-# target), so every reset/countdown render must fall back to BSD syntax or it
-# silently disappears. These try GNU first, then BSD, and echo "" on failure.
+# Date helpers. Both run on the render path several times a frame, so the
+# common shapes never leave bash: an epoch or a zoned ISO-8601 instant (the
+# API's `2026-12-08T06:59:59.511687+00:00`, stdin's epoch seconds) parse in
+# shell arithmetic, and formatting is the builtin strftime. Anything else —
+# an ISO string with no zone means LOCAL time to `date` — still goes to GNU
+# `date -d`, then BSD `date -j` (macOS is a supported target), and echoes ""
+# when neither can read it.
 
-# ISO-8601 string or epoch -> epoch seconds.
+# ISO-8601 string or epoch -> epoch seconds. The civil-date arithmetic is
+# Howard Hinnant's days_from_civil; fractions are dropped, as `date` does.
 _epoch_from_ts() {
     local ts="$1"
     [ -z "$ts" ] || [ "$ts" = "null" ] && return 0
     if [[ "$ts" =~ ^[0-9]+$ ]]; then printf '%s' "$ts"; return 0; fi
+    if [[ "$ts" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})[T\ ]([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$ ]]; then
+        local y=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]}))
+        local z="${BASH_REMATCH[8]}" off=0 era yoe doy doe
+        if [ "$z" != "Z" ]; then
+            z="${z/:/}"
+            off=$(( (10#${z:1:2} * 3600 + 10#${z:3:2} * 60) * ${z:0:1}1 ))
+        fi
+        (( y -= m <= 2 ))
+        era=$(( (y >= 0 ? y : y - 399) / 400 ))
+        yoe=$(( y - era * 400 ))
+        doy=$(( (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1 ))
+        doe=$(( yoe * 365 + yoe / 4 - yoe / 100 + doy ))
+        printf '%s' $(( (era * 146097 + doe - 719468) * 86400 + 10#${BASH_REMATCH[4]} * 3600 \
+            + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]} - off ))
+        return 0
+    fi
     local out
     out=$(date -d "$ts" +%s 2>/dev/null) && { printf '%s' "$out"; return 0; }
     # BSD: needs an explicit format and no fractional seconds / timezone.
@@ -1713,27 +1537,67 @@ _epoch_from_ts() {
     return 0
 }
 
-# epoch seconds + strftime format -> formatted string.
+# epoch seconds + strftime format -> formatted string, in the process's TZ.
+# Not `TZ=UTC _fmt_epoch`: bash 4.2's strftime ignores a TZ set for one
+# command (4.3+ re-reads it) — UTC goes through _iso_utc. Bash < 4.2 has no
+# `%(...)T` at all and takes the `date` fallback.
 _fmt_epoch() {
     local epoch="$1" fmt="$2" out
-    [ -z "$epoch" ] && return 0
+    [[ "$epoch" =~ ^-?[0-9]+$ ]] || return 0
+    printf -v out "%($fmt)T" "$epoch" 2>/dev/null && { printf '%s' "$out"; return 0; }
     out=$(date -d "@$epoch" +"$fmt" 2>/dev/null) && { printf '%s' "$out"; return 0; }
     out=$(date -r "$epoch" +"$fmt" 2>/dev/null) && printf '%s' "$out"
     return 0
 }
 
-# Cache badge — "quiet until it bites". Claude Code never re-renders an idle
-# session, and while active the cache is always freshly ~1 TTL from expiry, so
-# a proactive "expiring soon" is not honestly observable for a 1h (subscriber)
-# cache: the expiry only becomes real during an idle gap that produces no
-# render to warn in. So auto mode stays SILENT while healthy — no width spent
-# on a deadline that's always ~an hour out mid-session — and speaks only when
-# the rewrite actually happened:
+# epoch seconds -> "YYYY-MM-DDTHH:MM:SSZ", the inverse of _epoch_from_ts's
+# days_from_civil (Hinnant's civil_from_days). Arithmetic, so no bash
+# version and no TZ can shift it: these strings key the windows in the
+# usage.jsonl that ccpace reads too.
+_iso_utc() {
+    local e="$1" s z era doe yoe doy mp d m y
+    [[ "$e" =~ ^-?[0-9]+$ ]] || return 0
+    s=$(( e % 86400 )); z=$(( e / 86400 ))
+    if [ "$s" -lt 0 ]; then s=$(( s + 86400 )); z=$(( z - 1 )); fi
+    z=$(( z + 719468 ))
+    era=$(( (z >= 0 ? z : z - 146096) / 146097 ))
+    doe=$(( z - era * 146097 ))
+    yoe=$(( (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 ))
+    doy=$(( doe - (365 * yoe + yoe / 4 - yoe / 100) ))
+    mp=$(( (5 * doy + 2) / 153 ))
+    d=$(( doy - (153 * mp + 2) / 5 + 1 ))
+    m=$(( mp < 10 ? mp + 3 : mp - 9 ))
+    y=$(( yoe + era * 400 + (m <= 2) ))
+    printf '%04d-%02d-%02dT%02d:%02d:%02dZ' "$y" "$m" "$d" \
+        $(( s / 3600 )) $(( s % 3600 / 60 )) $(( s % 60 ))
+}
+
+# The local UTC offset in seconds ("-0800" -> -28800), from the builtin
+# strftime rather than a `date +%z | awk` pair (bash < 4.2: one `date`).
+tz_offset_secs() {
+    local z s
+    printf -v z '%(%z)T' -1 2>/dev/null || z=$(date +%z 2>/dev/null)
+    [[ "$z" =~ ^[+-][0-9]{4}$ ]] || { printf '0'; return 0; }
+    s=$(( 10#${z:1:2} * 3600 + 10#${z:3:2} * 60 ))
+    [ "${z:0:1}" = "-" ] && s=$((-s))
+    printf '%s' "$s"
+}
+
+# Cache badge — "quiet until it bites". While active the cache is always
+# freshly ~1 TTL from expiry, so auto mode stays SILENT while healthy — no
+# width spent on a deadline that's always ~an hour out mid-session. Since
+# 2.1.337 Claude Code re-renders an idle session when a warm cache reaches
+# its expires_at, so the moment it dies is observable now, and it is the one
+# moment the next turn's cost is knowable before it is paid:
 #   cache!<size>  a resume landing on a dead cache (idle-expiry break) or a
 #                 mid-session prefix collapse. <size> = re-cached tokens; the
 #                 miss bills at the write rate (20x a read on most models, 80x
 #                 on Fable 5.1) and burns 5h/7d quota on subscriptions. BOLD
 #                 red past CACHE_HEAVY_TOKENS — the >200k rewrite.
+#   cold <size>   the cache expired while idle (prompt_cache.warm false, a
+#                 cache was observed): <size> is what the next turn re-caches
+#                 (recache_tokens_if_cold). Yellow; bold red past
+#                 CACHE_HEAVY_TOKENS, the same weight a miss that size gets.
 #   cache~        a large prefix is (re)building this turn.
 # --cache always keeps the freeze-safe absolute deadline (cache@HH:MM = last
 # request + TTL): a past time in a frozen frame reads "expired at HH:MM", the
@@ -1771,6 +1635,13 @@ build_cache_indicator() {
             local col="$RED"
             [ "${break_tokens:-0}" -ge "$CACHE_HEAVY_TOKENS" ] 2>/dev/null && col="$BOLD_RED"
             echo "${col}${CACHE_GLYPH}!${size}${RESET}"
+            ;;
+        "cold")
+            local size=""
+            [ "${break_tokens:-0}" -ge 1000 ] 2>/dev/null && size=" $((break_tokens / 1000))k"
+            local col="$YELLOW"
+            [ "${break_tokens:-0}" -ge "$CACHE_HEAVY_TOKENS" ] 2>/dev/null && col="$BOLD_RED"
+            echo "${col}${CACHE_GLYPH}cold${size}${RESET}"
             ;;
         "building")
             # Glyph at full weight, trailing meta dim: an all-dim badge
@@ -1855,41 +1726,12 @@ format_money_minor() {
     fi
 }
 
-# API fetch floor while stdin carries rate_limits (5h/7d come free then)
-STDIN_RL_FETCH_TTL=120
-
-get_adaptive_ttl() {
-    local five_int=${1:-0}
-    if [ "$five_int" -ge 80 ]; then echo 30
-    elif [ "$five_int" -ge 50 ]; then echo 60
-    elif [ "$five_int" -ge 20 ]; then echo 120
-    else echo 300
-    fi
-}
-
-# The API-only half of the payload (model-scoped limits and extra usage) keeps
-# moving while a 5h cap is bypassed by lower-priority service. Claude Code
-# already supplies 5h/7d on stdin, so those sessions need the weekly-paced
-# API floor, not the 30 s hot-window cadence — but they must never freeze to
-# the reset. One helper owns the rule for both the outer spawn gate and the
-# fetcher's lock-side recheck.
-get_usage_fetch_ttl() {
-    local five_int="${1:-0}" stdin_rate_limits="${2:-0}" ttl
-    ttl=$(get_adaptive_ttl "$five_int")
-    if [ "$stdin_rate_limits" = "1" ] && [ "$ttl" -lt "$STDIN_RL_FETCH_TTL" ]; then
-        ttl="$STDIN_RL_FETCH_TTL"
-    fi
-    echo "$ttl"
-}
-
 # Atomically acquire a lock file, or return 1 if another process holds a
 # fresh one. noclobber (set -C) makes create-if-absent a single atomic step —
-# the old check-then-touch pattern left a window (hundreds of ms when a slow
-# token read sat between check and touch) where N freshly launched instances
-# all passed the check and stampeded the API with concurrent fetches.
-# A lock older than $2 is presumed orphaned (fetcher died), reaped, and
-# re-contended once; losing that race just skips this cycle — the winner is
-# fetching anyway.
+# check-then-touch leaves a window where N freshly launched instances all pass
+# the check. A lock older than $2 is presumed orphaned (its holder died),
+# reaped, and re-contended once; losing that race just skips this cycle — the
+# winner is doing the work anyway.
 acquire_lock() {
     local lock_file="$1" max_age="${2:-10}"
     if (set -C; : >"$lock_file") 2>/dev/null; then
@@ -1897,7 +1739,7 @@ acquire_lock() {
     fi
     local mtime age
     mtime=$(stat -c %Y "$lock_file" 2>/dev/null || stat -f %m "$lock_file" 2>/dev/null || echo 0)
-    age=$(($(date +%s) - mtime))
+    age=$((${NOW:-$(date +%s)} - mtime))
     if [ "$age" -ge "$max_age" ] 2>/dev/null; then
         rm -f "$lock_file"
         (set -C; : >"$lock_file") 2>/dev/null && return 0
@@ -1905,83 +1747,101 @@ acquire_lock() {
     return 1
 }
 
-# Remove a lock left behind by a fetch that died before cleanup. Without this,
-# a single orphaned *.lock permanently freezes the cache (the fetch gate skips
-# launching while the lock exists, and never reaps it). $2 = max age seconds.
-reap_stale_lock() {
-    local lock_file="$1" max_age="${2:-15}"
-    [ -f "$lock_file" ] || return 0
-    local mtime now age
-    mtime=$(stat -c %Y "$lock_file" 2>/dev/null || stat -f %m "$lock_file" 2>/dev/null || echo 0)
-    now=$(date +%s)
-    age=$((now - mtime))
-    [ "$age" -ge "$max_age" ] && rm -f "$lock_file"
-    return 0
-}
-
-# Merge the CLI's stdin rate_limits with cached usage JSON, window-aware.
+# Merge the CLI's stdin rate_limits into the cached usage JSON, window-aware.
 #
 # Neither source is always fresher: stdin reflects THIS session's last API
-# response (seconds old when active, hours old when idle — an idle session can
-# carry a window that already reset), while the shared cache is fed by whichever
-# concurrent session fetched last. Timestamps for stdin aren't available, but
-# two structural facts decide freshness without them:
-#   - across windows: the later resets_at IS the newer window
-#   - within one window: utilization only ever increases
-# So per window: newer resets_at wins outright; same window takes the max
-# utilization (the larger number is by definition the more recent reading).
-# Fields stdin lacks (extra_usage, model breakdowns) are left untouched.
-# Args: <usage_json> <five_pct> <five_reset> <seven_pct> <seven_reset>
+# response (seconds old when active, hours old when idle), while the shared
+# cache is fed by whichever session heard from the API last. What decides:
+#   - news (arg 6 = 1, see stdin_is_news): this session just had a response, so
+#     its numbers are the account's numbers now. They win, a fall included:
+#     the weekly counter can be reset inside a window, and a cache that only
+#     ever climbs would show the old number until the window ended.
+#   - otherwise the later resets_at IS the newer window, and within one window
+#     utilization only climbs, so the larger number is the later reading.
+# With arg 7 (now) a window whose reset has passed reads as idle and a
+# per-model limit from an ended week is dropped: nothing polls any more, so
+# nothing else would clear them. News also stamps the result for publishing:
+# `fetched_at`, `source`, and resets as ISO-8601, the shape every reader of
+# usage.cache parses. Each window is dated apart (`five_at`, `seven_at`): whole
+# sessions report no 5h, and their responses must not make an old one look
+# current. Fields stdin lacks are left untouched, dated `detail_at`.
+# One jq for the whole decision: resets arrive as epoch seconds (stdin) and as
+# ISO-8601 with fractions and an offset (the API), and both are compared as
+# instants — fractions dropped, the offset applied, as `date -d` did when this
+# took five jq forks and four date forks per render. An unparseable reset or a
+# missing cached window lets stdin win, exactly as before.
+# Args: <usage_json> <five_pct> <five_reset> <seven_pct> <seven_reset> [news] [now]
 merge_stdin_rate_limits() {
-    local usage="$1" fp="$2" fr="$3" sp="$4" sr="$5"
-
-    # Cached window state (utilization + resets_at) for comparison.
-    local c5p c5r c7p c7r
-    c5p=$(echo "$usage" | jq -r '.five_hour.utilization // empty' 2>/dev/null)
-    c5r=$(echo "$usage" | jq -r '.five_hour.resets_at // empty' 2>/dev/null)
-    c7p=$(echo "$usage" | jq -r '.seven_day.utilization // empty' 2>/dev/null)
-    c7r=$(echo "$usage" | jq -r '.seven_day.resets_at // empty' 2>/dev/null)
-
-    # Decide one window. Echoes "pct|reset" to apply, or "" to keep the cache.
-    _pick_window() {
-        local sp_="$1" sr_="$2" cp_="$3" cr_="$4"
-        [ -z "$sp_" ] && return 0                      # no stdin -> keep cache
-        if [ -z "$cp_" ] || [ -z "$cr_" ]; then        # no cache -> stdin wins
-            echo "${sp_}|${sr_}"; return 0
-        fi
-        local se ce
-        se=$(_epoch_from_ts "$sr_"); ce=$(_epoch_from_ts "$cr_")
-        if [ -z "$se" ] || [ -z "$ce" ]; then          # unparseable -> stdin
-            echo "${sp_}|${sr_}"; return 0
-        fi
-        if [ "$se" -gt "$ce" ] 2>/dev/null; then       # stdin has newer window
-            echo "${sp_}|${sr_}"
-        elif [ "$se" -lt "$ce" ] 2>/dev/null; then     # stdin window expired
-            return 0                                   # keep fresher cache
-        else                                           # same window: take max
-            if awk -v a="$sp_" -v b="$cp_" 'BEGIN{exit !((a+0) > (b+0))}'; then
-                echo "${sp_}|${sr_}"
-            fi                                         # else cache >= stdin: keep
-        fi
-    }
-
-    local pick5 pick7
-    pick5=$(_pick_window "$fp" "$fr" "$c5p" "$c5r")
-    pick7=$(_pick_window "$sp" "$sr" "$c7p" "$c7r")
-
-    local f5p="" f5r="" s7p="" s7r=""
-    [ -n "$pick5" ] && { f5p="${pick5%%|*}"; f5r="${pick5#*|}"; }
-    [ -n "$pick7" ] && { s7p="${pick7%%|*}"; s7r="${pick7#*|}"; }
-
-    echo "$usage" | jq \
-        --argjson fp "${f5p:-null}" --arg fr "$f5r" \
-        --argjson sp "${s7p:-null}" --arg sr "$s7r" \
-        '(.five_hour //= {}) | (.seven_day //= {})
-         | (if $fp != null then .five_hour.utilization = $fp
-              | .five_hour.resets_at = (if $fr == "" then null else $fr end) else . end)
-         | (if $sp != null then .seven_day.utilization = $sp
-              | .seven_day.resets_at = (if $sr == "" then null else $sr end) else . end)' \
-        2>/dev/null
+    local usage="$1" fp="$2" fr="$3" sp="$4" sr="$5" news="${6:-0}" now="${7:-}"
+    printf '%s' "$usage" | jq -c --arg fp "$fp" --arg fr "$fr" --arg sp "$sp" --arg sr "$sr" \
+        --argjson news "$news" --arg now "$now" --argjson drop "$REBASE_MIN_DROP_PCT" '
+        ($now | tonumber? // null) as $t
+        | def epoch:
+            if type == "number" then floor
+            elif type == "string" and test("^[0-9]+$") then tonumber
+            elif type == "string" then
+                (capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})?$")
+                 | (try ((.d + "Z") | fromdateiso8601) catch null) as $e
+                 | if $e == null then null
+                   elif (.z // "Z") == "Z" then $e
+                   else (.z | sub(":"; "")) as $z
+                        | $e - (if $z[0:1] == "-" then -1 else 1 end)
+                               * (($z[1:3] | tonumber) * 3600 + ($z[3:5] | tonumber) * 60)
+                   end) // null
+            else null end;
+        def ended: epoch as $e | $t != null and $e != null and $e <= $t;
+        def settle:
+            if type == "object" and (.resets_at | ended)
+            then {utilization: 0, resets_at: null} else . end;
+        # Per window: no stdin keeps the cache; no cache, or an instant that
+        # will not parse, takes stdin. The server jitters a reset by a second
+        # or so around the boundary, so one window is resets within 5 min.
+        def pick($p; $r):
+            if $p == "" then .
+            else ($p | tonumber? // null) as $pn
+            | (if $r == "" then null else $r end) as $rv
+            | if $pn == null or ($rv | ended) then .
+              else (.utilization // null) as $cp | (.resets_at // null) as $cr
+              | ($rv | epoch) as $se | ($cr | epoch) as $ce
+              | (if $cp == null or $cr == null or $se == null or $ce == null then true
+                 elif ($se - $ce | fabs) < 300 then $pn > $cp or ($news == 1 and $cp - $pn >= $drop)
+                 else $se > $ce or $news == 1 end) as $take
+              | if $take then .utilization = $pn | .resets_at = $rv | del(.utilization_precise) else . end
+              end
+            end;
+        def iso: epoch as $e | if $e == null then . else ($e | todate) end;
+        def same_as($w):
+            if ($w | type) == "object" and .percent != ($w.utilization // 0 | round)
+            then .percent = ($w.utilization // 0 | round) | .resets_at = $w.resets_at | del(.percent_precise)
+            else . end;
+        (if has("five_hour") then (.five_hour | type) else "absent" end) as $had5
+        | (.five_at // .fetched_at // 0) as $five_was
+        | (.seven_at // .fetched_at // 0) as $seven_was
+        | .five_hour |= ((. // {}) | settle | pick($fp; $fr))
+        | .seven_day |= ((. // {}) | settle | pick($sp; $sr))
+        # null says the plan has no 5h cap. Stdin saying nothing neither says
+        # that nor changes it: a window nobody has reported stays absent.
+        | if .five_hour != {} then . elif $had5 == "null" then .five_hour = null else del(.five_hour) end
+        | if .seven_day == {} then del(.seven_day) else . end
+        | (.seven_day.resets_at | epoch) as $week
+        | if $t == null or (.limits | type) != "array" then . else
+            .five_hour as $f | .seven_day as $s
+            | .limits |= map(
+                if .kind == "session" then same_as($f)
+                elif .kind == "weekly_all" then same_as($s)
+                else (.resets_at | epoch) as $e
+                    | select($e == null or ($e > $t and ($week == null or $e > $week - 300)))
+                end)
+          end
+        | if $news != 1 or $t == null then . else
+            (if .detail_at == null and .limits != null then .detail_at = (.fetched_at // 0) else . end)
+            # only the window stdin carried was heard just now
+            | .five_at = (if $fp == "" then $five_was else $t end)
+            | .seven_at = (if $sp == "" then $seven_was else $t end)
+            | .fetched_at = $t | .source = "stdin"
+            | (if .five_hour.resets_at then .five_hour.resets_at |= iso else . end)
+            | (if .seven_day.resets_at then .seven_day.resets_at |= iso else . end)
+          end' 2>/dev/null
 }
 
 format_duration() {
@@ -2008,7 +1868,7 @@ format_reset_relative() {
     local reset_epoch now_epoch delta
     reset_epoch=$(_epoch_from_ts "$ts")
     [ -z "$reset_epoch" ] && return
-    now_epoch=$(date +%s)
+    now_epoch=${NOW:-$(date +%s)}
     delta=$((reset_epoch - now_epoch))
     [ "$delta" -le 0 ] && { echo "now"; return; }
 
@@ -2044,7 +1904,7 @@ format_reset_absolute() {
     local reset_epoch
     reset_epoch=$(_epoch_from_ts "$ts")
     [ -z "$reset_epoch" ] && return
-    if [ "$reset_epoch" -le "$(date +%s)" ] 2>/dev/null; then
+    if [ "$reset_epoch" -le "${NOW:-$(date +%s)}" ] 2>/dev/null; then
         echo "now"
         return
     fi
@@ -2057,7 +1917,7 @@ get_reset_seconds() {
     local reset_epoch now_epoch
     reset_epoch=$(_epoch_from_ts "$ts")
     [ -z "$reset_epoch" ] && { echo ""; return; }
-    now_epoch=$(date +%s)
+    now_epoch=${NOW:-$(date +%s)}
     local delta=$((reset_epoch - now_epoch))
     [ "$delta" -lt 0 ] && delta=0
     echo "$delta"
@@ -2093,7 +1953,7 @@ seven_day_elapsed() {
 # Approximate (whole-day granularity) — it's an opt-in planning aid, not billing.
 weekend_secs_ahead() {
     local secs_left="$1" now_epoch wsecs=0 off=0 probe dow
-    now_epoch=$(date +%s)
+    now_epoch=${NOW:-$(date +%s)}
     while [ $(( off * 86400 )) -lt "$secs_left" ] 2>/dev/null; do
         probe=$(( now_epoch + off * 86400 ))
         dow=$(_fmt_epoch "$probe" '%u')  # 1=Mon .. 7=Sun
@@ -2178,7 +2038,7 @@ USAGE_LOG_MAX_BYTES="${USAGE_LOG_MAX_BYTES:-33554432}"  # 32 MiB cap
 
 # Every store this account may have been written to. A directory is where a
 # sample LANDED, not who it belongs to: the same uuid reaches the root when
-# an untagged statusline fetched, accounts/<tag>/ when a deva-tagged
+# an untagged statusline logged it, accounts/<tag>/ when a deva-tagged
 # container did — and a fresh tag starts an EMPTY directory for an account
 # with ten months of history one level up, so it renders "still learning"
 # for two weeks. Measured on one machine: 301 days at the root, 28 in the
@@ -2203,9 +2063,13 @@ usage_corpus_files() {
     done
     return 0
 }
+# A newline after each file: a writer killed mid-append leaves its last line
+# torn AND unterminated, and concatenated as-is that fragment glues to the
+# next file's first row — an intact row lost that ccpace, reading file by
+# file, still sees. The readers skip the blank line (`fromjson? | objects`).
 cat_usage_corpus() {
     local f
-    usage_corpus_files | while IFS= read -r f; do cat "$f" 2>/dev/null; done
+    usage_corpus_files | while IFS= read -r f; do cat "$f" 2>/dev/null; printf '\n'; done
     return 0
 }
 # mtime:size of every corpus file, one token — the cache key a derived file
@@ -2263,18 +2127,63 @@ REST_SLOT_AWAKE_MIN_SECS=9000
 rotate_usage_log() {
     local f="$1"
     [ -f "$f" ] || return 0
-    local size
+    local size mtime
     size=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f" 2>/dev/null || echo 0)
     [ "$size" -lt "$USAGE_LOG_MAX_BYTES" ] 2>/dev/null && return 0
     local rot_lock="${f}.rotate.lock"
     if mkdir "$rot_lock" 2>/dev/null; then
-        mv -f "$f" "${f}.1" 2>/dev/null
+        # Measured again under the lock: another writer may have rotated since,
+        # and moving its new log over .1 would throw the history away.
+        size=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f" 2>/dev/null || echo 0)
+        [ "$size" -lt "$USAGE_LOG_MAX_BYTES" ] 2>/dev/null || mv -f "$f" "${f}.1" 2>/dev/null
         rmdir "$rot_lock" 2>/dev/null
+    else
+        # A render cancelled mid-rotation leaves the lock; the next one rotates.
+        mtime=$(stat -c %Y "$rot_lock" 2>/dev/null || stat -f %m "$rot_lock" 2>/dev/null || echo "${NOW:-0}")
+        [ $(( ${NOW:-$(date +%s)} - mtime )) -ge 60 ] 2>/dev/null && rmdir "$rot_lock" 2>/dev/null
     fi
+    return 0
+}
+
+# Store hygiene, at most once a day, in the background pass. Nothing
+# else ever deletes here: sessions/ had grown to ~4600 files for ~1600
+# session ids, and ~150 *.tmp.<pid> files were left by renders Claude Code
+# cancelled mid-write. Deleted after STORE_PRUNE_DAYS: per-session render
+# state (sessions/<id>_*) and orphaned tmp files. Only names this script
+# writes are matched — providers/ and calendar-alerts belong to ccpace — and
+# the sessions/ dir itself stays: ccpace reads the newest mtime inside it as
+# an activity signal, and a week-old file is never the newest. The day is
+# claimed (prune.stamp, tmp + rename) before the sweep, so two passes that
+# land together sweep once.
+STORE_PRUNE_DAYS=7
+prune_store() {
+    local root="${CLAUDE_DATA_DIR:-}" sessions="${CLAUDE_CACHE_DIR:-}"
+    [ -n "$root" ] && [ -d "$root" ] || return 0
+    local stamp="$root/prune.stamp" now last=0
+    now=${NOW:-$(date +%s)}
+    [ -f "$stamp" ] && read -r last <"$stamp" 2>/dev/null
+    case "$last" in '' | *[!0-9]*) last=0 ;; esac
+    [ $(( now - last )) -ge 86400 ] || return 0
+    printf '%s\n' "$now" >"$stamp.tmp.$$" 2>/dev/null && mv -f "$stamp.tmp.$$" "$stamp" 2>/dev/null \
+        || { rm -f "$stamp.tmp.$$"; return 0; }
+    local age_min=$(( STORE_PRUNE_DAYS * 1440 )) d
+    if [ -n "$sessions" ] && [ -d "$sessions" ]; then
+        find "$sessions" -maxdepth 1 -type f \( -name '*_cache_health' -o -name '*_quota_seen' \
+            -o -name '*_flash_seen' -o -name '*_notice_seen' -o -name '*_api_seen' -o -name '*_cache_health.tmp.*' \
+            -o -name '*_seen.tmp.*' \) -mmin +"$age_min" -delete 2>/dev/null
+    fi
+    for d in "$root" "$root"/accounts/*/; do
+        [ -d "$d" ] || continue
+        find "$d" -maxdepth 1 -type f \( -name '*.cache.tmp.*' -o -name '*_seen.tmp.*' \
+            -o -name '*.err.tmp.*' -o -name 'ca-bundle.pem.tmp.*' -o -name '*.stamp.tmp.*' \) \
+            -mmin +"$age_min" -delete 2>/dev/null
+    done
+    debug_log "prune_store: removed session state and tmp files older than ${STORE_PRUNE_DAYS}d"
+    return 0
 }
 
 # Rebuild forecast.cache from usage.jsonl (at most hourly; called from the
-# fetch path, which is itself TTL-gated). Output: one small JSON the renders
+# background pass). Output: one small JSON the renders
 # can read for free:
 #   { schema, computed_at, days_history, recent_24h, recent_48h,
 #     pct_per_window, weekday_profile: {"0":sun.. "6":sat, unknown = -1},
@@ -2306,16 +2215,19 @@ build_seven_day_profile() {
     # turned.
     if [ -f "$out" ]; then
         local computed schema age
-        IFS=$'\t' read -r computed schema <<<"$(jq -r '[(.computed_at // 0), (.schema // 0)] | @tsv' "$out" 2>/dev/null)"
-        age=$(( $(date +%s) - ${computed:-0} ))
+        IFS=$'\t' read -r computed schema <<<"$(jq -r '[.computed_at, .schema | tonumber? // 0] | @tsv' "$out" 2>/dev/null)"
+        age=$(( ${NOW:-$(date +%s)} - ${computed:-0} ))
         [ "${schema:-0}" = "$FORECAST_SCHEMA" ] && [ "$age" -lt 3600 ] 2>/dev/null && return 0
     fi
     local now tzoff_s
-    now=$(date +%s)
+    now=${NOW:-$(date +%s)}
     # ±HHMM -> signed seconds (portable; date +%z works on GNU and BSD)
-    tzoff_s=$(date +%z | awk '{ s=substr($0,1,1)=="-"?-1:1; h=substr($0,2,2)+0; m=substr($0,4,2)+0; print s*(h*3600+m*60) }')
+    tzoff_s=$(tz_offset_secs)
     local data
-    data=$( cat_usage_corpus | jq -r --arg a "$acct" '
+    # -R + fromjson?: one line at a time, a line that does not parse is
+    # skipped. A plain `jq` stops at the first bad line, and one torn line in
+    # a sibling account's log starved every row stored after it (81 of 2359).
+    data=$( cat_usage_corpus | jq -R -r --arg a "$acct" '
             # Window identity for the ratio pairs: resets_at wobbles per
             # fetch (microseconds, and 06:59:59 vs 07:00:00 across the
             # boundary), so normalize to the nearest minute. Non-ISO values
@@ -2327,7 +2239,8 @@ build_seven_day_profile() {
                     (try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z")
                           | fromdateiso8601 | (. + 30) / 60 | floor) catch $raw)
                   end;
-            select((.type // "usage") == "usage" and (.timestamp // null) != null)
+            fromjson? | objects
+            | select((.type // "usage") == "usage" and (.timestamp // null) != null)
             # Rows of other accounts and rows with no uuid are dropped —
             # and COUNTED, as X-lines the reducer tallies into the corpus
             # stamp. A uuid-less row is refused, never guessed (some carry an
@@ -2440,7 +2353,7 @@ build_seven_day_profile() {
         }
         BEGIN { RESET_CONFIRM = 2; RESET_DROP = 15; swin = -1 }
         $1 == "X" { if ($2 == "nouuid") drop_nu++; else drop_other++; next }
-        # The union can hold the same observation twice (a fetch logged by
+        # The union can hold the same observation twice (one logged by
         # two writers before the pool existed); sorted, repeats are adjacent.
         $0 == prev_line { next }
         {
@@ -2563,7 +2476,9 @@ build_seven_day_profile() {
         }')
     if [ -n "$data" ]; then
         printf '%s\n' "$data" >"${out}.tmp.$$" 2>/dev/null && mv -f "${out}.tmp.$$" "$out"
-        debug_log "build_seven_day_profile: rebuilt ($(echo "$data" | jq -r '"\(.days_history) days, \(.corpus.samples) samples in \(.corpus.files) files, \(.corpus.dropped_no_uuid) no-uuid dropped"'), acct=${acct:0:8})"
+        if [ "$debug_mode" = true ]; then
+            debug_log "build_seven_day_profile: rebuilt ($(echo "$data" | jq -r '"\(.days_history) days, \(.corpus.samples) samples in \(.corpus.files) files, \(.corpus.dropped_no_uuid) no-uuid dropped"'))"
+        fi
     fi
 }
 
@@ -2602,8 +2517,8 @@ _profile_walk() {
     used_int=$(printf '%.0f' "$used" 2>/dev/null || echo 0)
     [ "$used_int" -gt 0 ] 2>/dev/null || return 0
     local tzoff_s
-    [ -n "$now" ] || now=$(date +%s)
-    tzoff_s=$(date +%z | awk '{ s=substr($0,1,1)=="-"?-1:1; h=substr($0,2,2)+0; m=substr($0,4,2)+0; print s*(h*3600+m*60) }')
+    [ -n "$now" ] || now=${NOW:-$(date +%s)}
+    tzoff_s=$(tz_offset_secs)
     # The 24 hour multipliers ride the same TSV. Anything that is not a
     # number lands as -1 and fails the read validation below: @tsv refuses an
     # object or an array outright, and a walk that goes silent because a
@@ -2773,8 +2688,8 @@ awake_secs() {
     local mults="$1" from="${2:-0}" to="${3:-0}" now="${4:-}"
     [ -n "$mults" ] || return 0
     local tzoff_s
-    [ -n "$now" ] || now=$(date +%s)
-    tzoff_s=$(date +%z | awk '{ s=substr($0,1,1)=="-"?-1:1; h=substr($0,2,2)+0; m=substr($0,4,2)+0; print s*(h*3600+m*60) }')
+    [ -n "$now" ] || now=${NOW:-$(date +%s)}
+    tzoff_s=$(tz_offset_secs)
     awk -v now="$now" -v tz="$tzoff_s" -v from="$from" -v to="$to" \
         -v rest="$REST_MULT_MAX" -v mults="$mults" 'BEGIN{
         if (split(mults, m, " ") != 24) { print 0; exit }
@@ -2808,27 +2723,28 @@ run_usage_report() {
     local jsonl="$CLAUDE_ACCOUNT_DIR/usage.jsonl"
     if [ -z "$(usage_corpus_files)" ]; then
         echo "no usage history yet ($jsonl)"
-        echo "the statusline logs every quota fetch; come back after a session or two."
+        echo "the statusline logs usage as you work; come back after a session or two."
         return 1
     fi
     local acct
     acct=$(jq -r '.account.uuid // empty' "$CLAUDE_ACCOUNT_DIR/profile.cache" 2>/dev/null)
     # profile.cache can postdate the log (fresh install): fall back to the
     # last snapshot's identity rather than reporting nothing.
-    [ -n "$acct" ] || acct=$(tail -1 "$jsonl" 2>/dev/null | jq -r '.user.uuid // empty' 2>/dev/null)
+    [ -n "$acct" ] || acct=$(tail -1 "$jsonl" 2>/dev/null | jq -R -r 'fromjson? | objects | .user.uuid // empty' 2>/dev/null)
     local now cutoff
-    now=$(date +%s)
+    now=${NOW:-$(date +%s)}
     cutoff=$(( now - days * 86400 ))
     # Mined stream: "S <7d-close-key> <final%>" per closed 7d window,
     # then "F <closed> <avg%> <capped>" for 5h windows, "N <samples>".
     local mined
-    mined=$( cat_usage_corpus | jq -r --arg a "$acct" --argjson cut "$cutoff" '
+    mined=$( cat_usage_corpus | jq -R -r --arg a "$acct" --argjson cut "$cutoff" '
         def norm: tostring | . as $raw
             | if $raw == "" then "" else
                 (try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z")
                       | fromdateiso8601 | (. + 30) / 60 | floor) catch $raw)
               end;
-        select((.type // "usage") == "usage" and (.user.uuid // "") == $a
+        fromjson? | objects
+        | select((.type // "usage") == "usage" and (.user.uuid // "") == $a
                and (.timestamp // 0) >= $cut)
         | [.timestamp, (.five_hour.utilization // ""), (.seven_day.utilization // ""),
            ((.five_hour.resets_at // "") | norm), ((.seven_day.resets_at // "") | norm)]
@@ -2904,8 +2820,8 @@ run_usage_report() {
     # Price. A percentage is not a quantity you can reason about; a dollar is.
     local upp usd24 usd7d paired
     upp=$(forecast_usd_per_pct)
-    eval "$(jq -r '@sh "usd24=\(.cost.usd_24h // 0)", @sh "usd7d=\(.cost.usd_7d // 0)",
-                   @sh "paired=\(.cost.paired_pct // 0)"' \
+    eval "$(jq -r '@sh "usd24=\(.cost.usd_24h // 0 | tonumber? // 0 | tostring)", @sh "usd7d=\(.cost.usd_7d // 0 | tonumber? // 0 | tostring)",
+                   @sh "paired=\(.cost.paired_pct // 0 | tonumber? // 0 | tostring)"' \
         "$CLAUDE_ACCOUNT_DIR/forecast.cache" 2>/dev/null)" 2>/dev/null || true
     if [ -n "$upp" ]; then
         printf 'price: ~$%s per 7d point%s · one 5h window ~$%s · a full week ~$%s\n' \
@@ -3028,7 +2944,7 @@ last_logged_model() {
     local jsonl="$CLAUDE_ACCOUNT_DIR/usage.jsonl"
     [ -f "$jsonl" ] || return 0
     tail -n 200 "$jsonl" 2>/dev/null \
-        | jq -r '.model // empty' 2>/dev/null \
+        | jq -R -r 'fromjson? | objects | .model // empty' 2>/dev/null \
         | awk 'NF { m = $0 } END { if (m != "") print m }'
 }
 
@@ -3046,8 +2962,8 @@ run_check() {
         return 3
     fi
     local fetched age
-    fetched=$(jq -r '.fetched_at // 0' "$uc" 2>/dev/null)
-    age=$(( $(date +%s) - ${fetched:-0} ))
+    fetched=$(jq -r '.fetched_at | if type == "number" then floor else 0 end' "$uc" 2>/dev/null)
+    age=$(( ${NOW:-$(date +%s)} - ${fetched:-0} ))
     if [ "$age" -gt 3600 ] 2>/dev/null; then
         # The state-dir contract's staleness rule: >1h old means no active
         # session feeds this account — the numbers describe the past.
@@ -3057,7 +2973,7 @@ run_check() {
     local last_model
     last_model=$(last_logged_model)
     local line plain
-    line=$(notice_long_line "$(notice_collect "$(cat "$uc")" auto "$last_model")")
+    line=$(notice_long_line "$(notice_collect "$(settled_usage "$uc")" auto "$last_model")")
     if [ -z "$line" ]; then
         echo "calm"
         return 0
@@ -3081,7 +2997,7 @@ run_session_summary() {
     [ ! -t 0 ] && sid=$(cat 2>/dev/null | jq -r '.session_id // empty' 2>/dev/null)
     local jsonl="$CLAUDE_ACCOUNT_DIR/usage.jsonl"
     if [ -z "$sid" ] && [ -f "$jsonl" ]; then
-        sid=$(jq -r 'select((.type // "") == "usage") | .session_id // empty' "$jsonl" 2>/dev/null | tail -1)
+        sid=$(jq -R -r 'fromjson? | objects | select((.type // "") == "usage") | .session_id // empty' "$jsonl" 2>/dev/null | tail -1)
     fi
     if [ -z "$sid" ]; then
         echo "session-summary: no session id (pipe hook JSON, or log some usage first)"
@@ -3092,8 +3008,9 @@ run_session_summary() {
         return 1
     fi
     local out
-    out=$( { cat "${jsonl}.1" 2>/dev/null; cat "$jsonl" 2>/dev/null; } | jq -r --arg s "$sid" '
-            select((.type // "") == "usage" and (.session_id // "") == $s)
+    out=$( { cat "${jsonl}.1" 2>/dev/null; cat "$jsonl" 2>/dev/null; } | jq -R -r --arg s "$sid" '
+            fromjson? | objects
+            | select((.type // "") == "usage" and (.session_id // "") == $s)
             | [.timestamp, (.five_hour.utilization // ""),
                (.seven_day.utilization // ""), (.model // "")]
             | @tsv' 2>/dev/null \
@@ -3239,15 +3156,28 @@ windows_ahead() {
 # One pass over usage.jsonl(.1) for both strips, cached in week.cache keyed
 # by the two period starts and the log's mtime:size — the scan is a whole-log
 # jq pass, far too heavy for a per-render path, and the cells only move when
-# a sample lands. Prints two lines, each "span_lo span_hi slot:cost,...", or
-# empty when the log holds nothing for that period:
-#   1. the 7d strip: a window instance is keyed by its 5h resets_at rounded
-#      to 5 min (the API jitters it, and 05:59:59/06:00:00 are one window),
-#      cost = the 7d delta observed inside it;
+# a sample lands. Renders never call it: the background pass rebuilds the
+# cache (refresh_week_cache) and a render reads it as it is
+# (week_cache_cells). The `week` subcommand still calls it directly.
+# Prints two lines, each "span_lo span_hi slot:cost,...", or empty when the
+# log holds nothing for that period:
+#   1. the 7d strip, per 5h slot of the period: the 7d points observed in
+#      it (max - min). A sample inside a 5h window takes its window's slot —
+#      the window keyed by its resets_at rounded to 5 min (the API jitters
+#      it, and 05:59:59/06:00:00 are one window). A sample with
+#      `"five_hour": null` has no window: it takes the slot its own
+#      timestamp falls in, floor((ts - period_start) / 18000) — the grid
+#      ccpace keys on too. A five_hour object with a null resets_at is an
+#      idle window, not a missing cap, and a row with no five_hour key is
+#      not a quota sample; both stay out, as before.
 #   2. the 5h strip: samples of the current 5h window (same key), sorted,
 #      walked as a monotone envelope (running max — utilization only climbs
 #      inside a window; a dip is a stale reading, never a refund), each
 #      step credited to the hour cell the sample fell in.
+# Lines are parsed one at a time (-R + fromjson?): a torn line is skipped,
+# never a reason to draw the week blank. Each row is cut to the four numbers
+# the cells need while it streams, so the ~50 MB union never sits in jq's
+# heap whole (`jq -s` peaked at ~300 MB).
 week_scan() {
     local period_start="$1" five_start="${2:-0}"
     local wc="$CLAUDE_ACCOUNT_DIR/week.cache"
@@ -3256,11 +3186,11 @@ week_scan() {
     sig="$(usage_corpus_sig)"
     if [ -f "$wc" ]; then
         local c_ps c_fs c_sig c_at c_week c_five
-        eval "$(jq -r '@sh "c_ps=\(.period_start // 0)", @sh "c_fs=\(.five_start // 0)",
-                       @sh "c_sig=\(.log_sig // "")", @sh "c_at=\(.at // 0)",
-                       @sh "c_week=\(.week // .hist // "")", @sh "c_five=\(.five // "")"' "$wc" 2>/dev/null)"
+        eval "$(jq -r '@sh "c_ps=\(.period_start // 0 | tonumber? // 0 | tostring)", @sh "c_fs=\(.five_start // 0 | tonumber? // 0 | tostring)",
+                       @sh "c_sig=\(.log_sig // "" | tostring)", @sh "c_at=\(.at // 0 | tonumber? // 0 | tostring)",
+                       @sh "c_week=\(.week // .hist // "" | tostring)", @sh "c_five=\(.five // "" | tostring)"' "$wc" 2>/dev/null)"
         if [ "$c_ps" = "$period_start" ] && [ "$c_fs" = "$five_start" ] && [ "$c_sig" = "$sig" ] \
-            && [ $(( $(date +%s) - ${c_at:-0} )) -lt "$WEEK_CACHE_TTL_SECS" ] 2>/dev/null; then
+            && [ $(( ${NOW:-$(date +%s)} - ${c_at:-0} )) -lt "$WEEK_CACHE_TTL_SECS" ] 2>/dev/null; then
             printf '%s\n%s\n' "$c_week" "$c_five"
             return 0
         fi
@@ -3272,34 +3202,52 @@ week_scan() {
     # them as one account s week.
     # `|| true`: under `set -e` a bare `x=$(cmd)` aborts AT the assignment,
     # and jq exits nonzero on a missing profile.cache — which is the normal
-    # state before the first fetch.
+    # state before the first background pass.
     local acct=""
     acct=$(jq -r '.account.uuid // empty' "$CLAUDE_ACCOUNT_DIR/profile.cache" 2>/dev/null) || true
     local scan week five
     scan=$( cat_usage_corpus \
-        | jq -sr --argjson ps "$period_start" --argjson w "$WEEK_CELLS" \
+        | jq -nR -r --argjson ps "$period_start" --argjson w "$WEEK_CELLS" \
                  --arg acct "$acct" \
                  --argjson fs "$five_start" --argjson fw "$FIVE_CELLS" --argjson fc "$FIVE_CELL_SECS" '
-            def wkey: .five_hour.resets_at | sub("\\.[0-9]+";"") | sub("\\+00:00";"Z")
-                      | fromdateiso8601 | . / 300 | round * 300;
+            def epoch: if type == "number" then . else
+                           sub("\\.[0-9]+";"") | sub("\\+00:00";"Z") | fromdateiso8601 end;
+            def wkey: .five_hour.resets_at | epoch | . / 300 | round * 300;
             def span: (map(.t) | min | tostring) + " " + (map(.t) | max | tostring);
-            [ .[] | select(.five_hour.resets_at)
-                  | select($acct == "" or (.user.uuid // "") == $acct) ] as $all
+            (if $fs > 0 and $fs < $ps then $fs else $ps end) as $lo
+            | [ inputs | fromjson? | objects
+                | select((.type // "usage") == "usage")
+                | select($acct == "" or (.user.uuid // "") == $acct)
+                | select((.timestamp | type) == "number" and .timestamp >= $lo)
+                | if .five_hour == null then  # no 5h cap, or none reported
+                      # the grid is the period of the sample itself: one logged
+                      # at or past its own reset (Claude Code re-renders at
+                      # resets_at) or keyed to another period is not this week
+                      ((try (.seven_day.resets_at | epoch) catch null) as $r
+                       | select($r == null or (.timestamp < $r
+                                and ((($r - 604800) / 300 | round) * 300) == $ps))
+                       | { g: true, t: .timestamp, s: .seven_day.utilization,
+                           k: ($ps + (((.timestamp - $ps) / 18000) | floor) * 18000) })
+                  elif .five_hour.resets_at then
+                      ((try (wkey - 18000) catch null) as $k
+                       | select($k != null)
+                       | { g: false, t: .timestamp, k: $k,
+                           s: .seven_day.utilization, u: .five_hour.utilization })
+                  else empty end ] as $all
             | ( $all
-                | map(select(.seven_day.utilization != null and .timestamp >= $ps)
-                      | { k: (wkey - 18000), t: .timestamp, s: .seven_day.utilization })
+                | map(select(.s != null and .t >= $ps)
+                      | . + { slot: ((.k - $ps) / 18000 | floor) })
                 | if length == 0 then "" else
                     span + " " +
-                    (group_by(.k) | map({ slot: ((.[0].k - $ps) / 18000 | floor),
-                                          cost: ((map(.s) | max) - (map(.s) | min)) })
+                    (group_by(.slot) | map({ slot: .[0].slot,
+                                             cost: ((map(.s) | max) - (map(.s) | min)) })
                      | map(select(.slot >= 0 and .slot < $w))
                      | map("\(.slot):\(.cost)") | join(","))
                   end ) as $week
             | ( if $fs == 0 then "" else
                   $all
-                  | map(select(.five_hour.utilization != null and .timestamp >= $fs)
-                        | { k: (wkey - 18000), t: .timestamp, u: .five_hour.utilization })
-                  | map(select(.k == $fs)) | sort_by(.t)
+                  | map(select((.g | not) and .u != null and .t >= $fs and .k == $fs))
+                  | sort_by(.t)
                   | if length == 0 then "" else
                       . as $a
                       | span + " " +
@@ -3317,13 +3265,52 @@ week_scan() {
     five=$(printf '%s\n' "$scan" | sed -n 2p)
     local tmp="${wc}.tmp.$$"
     if jq -nc --argjson ps "$period_start" --argjson fs "$five_start" --arg sig "$sig" \
-          --argjson at "$(date +%s)" --arg week "$week" --arg five "$five" \
+          --argjson at "${NOW:-$(date +%s)}" --arg week "$week" --arg five "$five" \
           '{period_start:$ps,five_start:$fs,log_sig:$sig,at:$at,week:$week,five:$five}' >"$tmp" 2>/dev/null; then
         mv -f "$tmp" "$wc" 2>/dev/null || rm -f "$tmp"
     else
         rm -f "$tmp"
     fi
     printf '%s\n%s\n' "$week" "$five"
+}
+
+# The periods a render of this usage asks the ledger for: "<period_start>
+# <five_start>", 0 for a window that is not live. One definition for the
+# render (which reads week.cache) and the background rebuild (which writes
+# it), so the two cannot key the cache differently.
+week_periods() {
+    local usage_data="$1" now="$2" five_reset="" seven_reset="" five_secs seven_secs ps=0 fs=0
+    eval "$(printf '%s' "$usage_data" | jq -r '
+        @sh "five_reset=\(.five_hour.resets_at // "" | tostring)",
+        @sh "seven_reset=\(.seven_day.resets_at // "" | tostring)"' 2>/dev/null)"
+    five_secs=$(get_reset_seconds "$five_reset")
+    seven_secs=$(get_reset_seconds "$seven_reset")
+    [ -n "$seven_secs" ] && [ "$seven_secs" -gt 0 ] 2>/dev/null && ps=$(week_period_start "$now" "$seven_secs")
+    [ -n "$five_secs" ] && [ "$five_secs" -gt 0 ] 2>/dev/null && fs=$(five_period_start "$now" "$five_secs")
+    echo "$ps $fs"
+}
+
+# Background half of the week row: rebuild week.cache for the periods this
+# usage puts the render in. Called from the background pass; week_scan's own key (periods, log signature, 5-min TTL) decides
+# whether there is anything to do.
+refresh_week_cache() {
+    local ps fs
+    read -r ps fs <<<"$(week_periods "$1" "${NOW:-$(date +%s)}")"
+    [ "${ps:-0}" != 0 ] || [ "${fs:-0}" != 0 ] || return 0
+    week_scan "${ps:-0}" "${fs:-0}" >/dev/null
+}
+
+# Render half: the cells week.cache holds for exactly these periods, as the
+# two lines week_scan prints. A cache built for another period (a new week, a
+# new 5h window the background has not caught up with yet) is no history for
+# this one: that half reads empty, and the strip draws unknown until the
+# next pass rebuilds it. A few minutes stale is fine — cells are history.
+week_cache_cells() {
+    local period_start="$1" five_start="${2:-0}" wc="$CLAUDE_ACCOUNT_DIR/week.cache"
+    [ -f "$wc" ] || return 0
+    jq -r --argjson ps "$period_start" --argjson fs "$five_start" '
+        (if $ps != 0 and (.period_start // 0) == $ps then (.week // .hist // "") else "" end),
+        (if $fs != 0 and (.five_start // 0) == $fs then (.five // "") else "" end)' "$wc" 2>/dev/null
 }
 
 week_history_cells() { week_scan "$1" "${2:-0}" | sed -n 1p; }
@@ -3376,7 +3363,7 @@ build_ledger_strip() {
     [ -n "$hist" ] && read -r span_lo span_hi cells <<<"$hist"
     local fill_color tzoff_s
     fill_color=$(get_usage_color "$pct")
-    tzoff_s=$(date +%z | awk '{ s=substr($0,1,1)=="-"?-1:1; h=substr($0,2,2)+0; m=substr($0,4,2)+0; print s*(h*3600+m*60) }')
+    tzoff_s=$(tz_offset_secs)
     awk -v w="$cells_n" -v cs="$cell_secs" -v ps="$ps" -v now="$now" -v dry="$dry" \
         -v gaps="$gaps" -v tz="$tzoff_s" -v fut="$fut" \
         -v minhide="$WEEK_FUTURE_MIN_HIDE" -v unfoldmax="$WEEK_FUTURE_UNFOLD_MAX" \
@@ -3603,30 +3590,30 @@ build_week_row() {
     [ -n "$usage_data" ] || return 0
     local five_util five_reset seven_util seven_reset
     eval "$(echo "$usage_data" | jq -r '
-        @sh "five_util=\(.five_hour.utilization // 0)",
-        @sh "five_reset=\(.five_hour.resets_at // "")",
-        @sh "seven_util=\(.seven_day.utilization // 0)",
-        @sh "seven_reset=\(.seven_day.resets_at // "")"
+        @sh "five_util=\(.five_hour.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "five_reset=\(.five_hour.resets_at // "" | tostring)",
+        @sh "seven_util=\(.seven_day.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "seven_reset=\(.seven_day.resets_at // "" | tostring)"
     ' 2>/dev/null)"
     local five_int seven_int five_secs seven_secs now
     five_int=$(printf '%.0f' "$five_util" 2>/dev/null || echo 0)
     seven_int=$(printf '%.0f' "$seven_util" 2>/dev/null || echo 0)
     five_secs=$(get_reset_seconds "$five_reset")
     seven_secs=$(get_reset_seconds "$seven_reset")
-    now=$(date +%s)
+    now=${NOW:-$(date +%s)}
     local have_seven=0 have_five=0 period_start=0 five_start=0
     [ -n "$seven_secs" ] && [ "$seven_secs" -gt 0 ] 2>/dev/null && have_seven=1
     [ -n "$five_secs" ] && [ "$five_secs" -gt 0 ] 2>/dev/null && have_five=1
     [ "$have_seven" = 1 ] || [ "$have_five" = 1 ] || return 0
     [ "$have_seven" = 1 ] && period_start=$(week_period_start "$now" "$seven_secs")
     [ "$have_five" = 1 ] && five_start=$(five_period_start "$now" "$five_secs")
+    # History is whatever week.cache holds for these periods; the scan that
+    # fills it runs in the background pass (refresh_week_cache), never
+    # here. The keys match week_periods: same formulas, same inputs.
     local week_hist="" five_hist=""
-    if [ "$have_seven" = 1 ]; then
-        mapfile -t _scan < <(week_scan "$period_start" "$five_start")
-        week_hist="${_scan[0]:-}"; five_hist="${_scan[1]:-}"
-    else
-        five_hist=$(five_history_cells 0 "$five_start")
-    fi
+    # two reads, not mapfile: that is bash 4, and macOS's /bin/bash is 3.2
+    { IFS= read -r week_hist; IFS= read -r five_hist; } \
+        < <(week_cache_cells "$period_start" "$five_start") || true
     if [ "$mode" != "always" ]; then
         ledger_has_past "$week_hist" "$now" "$period_start" 18000 \
             || ledger_has_past "$five_hist" "$now" "$five_start" "$FIVE_CELL_SECS" \
@@ -3652,11 +3639,11 @@ run_week() {
         return 3
     fi
     local usage seven_util seven_reset fetched
-    usage=$(cat "$uc")
+    usage=$(settled_usage "$uc")
     eval "$(echo "$usage" | jq -r '
-        @sh "seven_util=\(.seven_day.utilization // 0)",
-        @sh "seven_reset=\(.seven_day.resets_at // "")",
-        @sh "fetched=\(.fetched_at // 0)"
+        @sh "seven_util=\(.seven_day.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "seven_reset=\(.seven_day.resets_at // "" | tostring)",
+        @sh "fetched=\(.fetched_at | if type == "number" then floor else 0 end | tostring)"
     ' 2>/dev/null)"
     local seven_int seven_secs
     seven_int=$(printf '%.0f' "$seven_util" 2>/dev/null || echo 0)
@@ -3666,7 +3653,7 @@ run_week() {
         return 3
     fi
     local now age stale=""
-    now=$(date +%s)
+    now=${NOW:-$(date +%s)}
     age=$((now - ${fetched:-0}))
     [ "$age" -gt 3600 ] 2>/dev/null && stale=" (stale $(format_duration $((age * 1000))))"
 
@@ -3709,16 +3696,22 @@ delta_flash() {
     local key="$1" cur="$2" state_file="$3"
     [ -n "$state_file" ] && [ -n "$key" ] || { echo 0; return 0; }
     case "$cur" in '' | *[!0-9-]*) echo 0; return 0 ;; esac
-    local now="${STATUSLINE_TEST_NOW_EPOCH:-$(date +%s)}"
+    local now="${STATUSLINE_TEST_NOW_EPOCH:-${NOW:-$(date +%s)}}"
 
-    local seen="" at=0 d=0
+    # Every key's entry in one read: this key's decides the flash, the others
+    # are written back beside it — the write is printf, not a second jq.
+    local seen="" at=0 d=0 others="" k s a dd
     if [ -f "$state_file" ]; then
-        eval "$(jq -r --arg k "$key" '
-            .[$k] // {} |
-            @sh "seen=\(.seen // "")",
-            @sh "at=\(.at // 0)",
-            @sh "d=\(.delta // 0)"
-        ' "$state_file" 2>/dev/null)"
+        while IFS=$'\t' read -r k s a dd; do
+            [[ "$k" =~ ^[A-Za-z0-9_.-]+$ && "$s" =~ ^-?[0-9]+$ && "$a" =~ ^[0-9]+$ && "$dd" =~ ^-?[0-9]+$ ]] || continue
+            if [ "$k" = "$key" ]; then
+                seen="$s" at="$a" d="$dd"
+                continue
+            fi
+            others+="\"$k\":{\"seen\":$s,\"at\":$a,\"delta\":$dd},"
+        done < <(jq -r 'to_entries[]? | select(.value | type == "object")
+                    | [.key, (.value.seen // ""), (.value.at // 0), (.value.delta // 0)] | @tsv' \
+                    "$state_file" 2>/dev/null)
     fi
 
     if [ -z "$seen" ]; then
@@ -3731,22 +3724,13 @@ delta_flash() {
         at=0 d=0
     fi
 
-    mkdir -p "$(dirname "$state_file")" 2>/dev/null
-    local tmp="${state_file}.tmp.$$"
-    if [ -f "$state_file" ]; then
-        jq -c --arg k "$key" \
-            --argjson v "{\"seen\":$cur,\"at\":$at,\"delta\":$d}" \
-            '. + {($k): $v}' "$state_file" >"$tmp" 2>/dev/null
-    else
-        jq -n -c --arg k "$key" \
-            --argjson v "{\"seen\":$cur,\"at\":$at,\"delta\":$d}" \
-            '{($k): $v}' >"$tmp" 2>/dev/null
-    fi
-    if [ -s "$tmp" ]; then
-        mv -f "$tmp" "$state_file" 2>/dev/null
-    else
-        rm -f "$tmp" 2>/dev/null
-    fi
+    ensure_parent_dir "$state_file"
+    local tmp="${state_file}.tmp.$$" j_cur j_at j_d
+    json_int_v j_cur "$cur"
+    json_int_v j_at "$at"
+    json_int_v j_d "$d"
+    printf '{%s"%s":{"seen":%s,"at":%s,"delta":%s}}\n' "$others" "$key" "$j_cur" "$j_at" "$j_d" \
+        >"$tmp" 2>/dev/null && mv -f "$tmp" "$state_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
     echo "$d"
 }
 
@@ -3772,17 +3756,17 @@ delta_flash_part() {
 quota_bump_notice() {
     local five_cur="$1" seven_cur="$2" state_file="$3"
     [ -n "$state_file" ] || { echo "0 0"; return 0; }
-    local now="${STATUSLINE_TEST_NOW_EPOCH:-$(date +%s)}"
+    local now="${STATUSLINE_TEST_NOW_EPOCH:-${NOW:-$(date +%s)}}"
 
     local five_seen="" five_at=0 five_d=0 seven_seen="" seven_at=0 seven_d=0
     if [ -f "$state_file" ]; then
         eval "$(jq -r '
-            @sh "five_seen=\(.five.seen // "")",
-            @sh "five_at=\(.five.bump_at // 0)",
-            @sh "five_d=\(.five.delta // 0)",
-            @sh "seven_seen=\(.seven.seen // "")",
-            @sh "seven_at=\(.seven.bump_at // 0)",
-            @sh "seven_d=\(.seven.delta // 0)"
+            @sh "five_seen=\(.five.seen // "" | tonumber? // "" | tostring)",
+            @sh "five_at=\(.five.bump_at // 0 | tonumber? // 0 | tostring)",
+            @sh "five_d=\(.five.delta // 0 | tonumber? // 0 | tostring)",
+            @sh "seven_seen=\(.seven.seen // "" | tonumber? // "" | tostring)",
+            @sh "seven_at=\(.seven.bump_at // 0 | tonumber? // 0 | tostring)",
+            @sh "seven_d=\(.seven.delta // 0 | tonumber? // 0 | tostring)"
         ' "$state_file" 2>/dev/null)"
     fi
 
@@ -3804,16 +3788,18 @@ quota_bump_notice() {
     read -r five_at five_d <<<"$(_judge "$five_cur" "$five_seen" "$five_at" "$five_d")"
     read -r seven_at seven_d <<<"$(_judge "$seven_cur" "$seven_seen" "$seven_at" "$seven_d")"
 
-    mkdir -p "$(dirname "$state_file")" 2>/dev/null
-    local tmp="${state_file}.tmp.$$"
-    jq -n -c \
-        --argjson fs "${five_cur:-0}" --argjson fa "$five_at" --argjson fd "$five_d" \
-        --argjson ss "${seven_cur:-0}" --argjson sa "$seven_at" --argjson sd "$seven_d" \
-        --argjson up "$now" \
-        '{five:{seen:$fs,bump_at:$fa,delta:$fd},
-          seven:{seen:$ss,bump_at:$sa,delta:$sd},
-          updated_at:$up}' >"$tmp" 2>/dev/null && mv -f "$tmp" "$state_file" 2>/dev/null
-    rm -f "$tmp" 2>/dev/null
+    ensure_parent_dir "$state_file"
+    local tmp="${state_file}.tmp.$$" j_fs j_fa j_fd j_ss j_sa j_sd j_up
+    json_int_v j_fs "${five_cur:-0}"
+    json_int_v j_fa "$five_at"
+    json_int_v j_fd "$five_d"
+    json_int_v j_ss "${seven_cur:-0}"
+    json_int_v j_sa "$seven_at"
+    json_int_v j_sd "$seven_d"
+    json_int_v j_up "$now"
+    printf '{"five":{"seen":%s,"bump_at":%s,"delta":%s},"seven":{"seen":%s,"bump_at":%s,"delta":%s},"updated_at":%s}\n' \
+        "$j_fs" "$j_fa" "$j_fd" "$j_ss" "$j_sa" "$j_sd" "$j_up" \
+        >"$tmp" 2>/dev/null && mv -f "$tmp" "$state_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 
     echo "${five_d:-0} ${seven_d:-0}"
 }
@@ -3852,7 +3838,7 @@ build_scoped_quota_display() {
     [ -n "$scoped_tsv" ] || return 0
 
     local model_lc
-    model_lc=$(printf '%s' "$current_model" | tr '[:upper:]' '[:lower:]')
+    lower_v model_lc "$current_model"
     local scope_name scope_pct
     while IFS=$'\t' read -r scope_name scope_pct; do
         [ -n "$scope_name" ] || continue
@@ -3877,20 +3863,22 @@ build_usage_display() {
     local usage_data="$1"
     local user_tier="${2:-}"  # MAX, PRO, ENT, TEAM, or empty
     local bump_state_file="${3:-}"  # optional: enables the +N bump flash
+    local five_age="${4:-}" seven_age="${5:-}"  # `~2h`: how old each number is
 
     if [ -z "$usage_data" ]; then
         echo ""
         return
     fi
 
-    local five_util five_reset seven_util seven_reset opus_util sonnet_util
-    eval "$(echo "$usage_data" | jq -r '
-        @sh "five_util=\(.five_hour.utilization // 0)",
-        @sh "five_reset=\(.five_hour.resets_at // "")",
-        @sh "seven_util=\(.seven_day.utilization // 0)",
-        @sh "seven_reset=\(.seven_day.resets_at // "")",
-        @sh "opus_util=\(.seven_day_opus.utilization // 0)",
-        @sh "sonnet_util=\(.seven_day_sonnet.utilization // 0)"
+    local five_util five_reset seven_util seven_reset opus_util sonnet_util has_scoped=false
+    eval "$(printf '%s' "$usage_data" | jq -r '
+        @sh "five_util=\(.five_hour.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "five_reset=\(.five_hour.resets_at // "" | tostring)",
+        @sh "seven_util=\(.seven_day.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "seven_reset=\(.seven_day.resets_at // "" | tostring)",
+        @sh "opus_util=\(.seven_day_opus.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "sonnet_util=\(.seven_day_sonnet.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "has_scoped=\([.limits[]? | select(.kind == "weekly_scoped")] | length > 0 | tostring)"
     ' 2>/dev/null)"
 
     local five_int=$(printf '%.0f' "$five_util" 2>/dev/null || echo 0)
@@ -3941,7 +3929,7 @@ build_usage_display() {
         elif [ "$five_bump" -gt 0 ] 2>/dev/null; then
             bump_part="${color}${REVERSE}+${five_bump}${NO_REVERSE}"
         fi
-        parts+=("${DIM}5h${color}[${five_label}${reset_suffix}]${bump_part}${RESET}")
+        parts+=("${DIM}5h${color}[${five_label}${reset_suffix}]${bump_part}${RESET}${five_age:+$DIM$five_age$RESET}")
     fi
 
     # 7d aggregate quota (if present and >0). Color comes from PACE, not level:
@@ -4014,7 +4002,7 @@ build_usage_display() {
         fi
         local bump_part=""
         [ "$seven_bump" -gt 0 ] 2>/dev/null && bump_part="${color}${REVERSE}+${seven_bump}${NO_REVERSE}"
-        parts+=("${DIM}7d${color}[${seven_int}%${reset_suffix}]${bump_part}${RESET}")
+        parts+=("${DIM}7d${color}[${seven_int}%${reset_suffix}]${bump_part}${RESET}${seven_age:+$DIM$seven_age$RESET}")
     fi
 
     # Legacy model-specific 7d quotas (pre-limits[] responses only). When the
@@ -4023,9 +4011,7 @@ build_usage_display() {
     # to the model+context block via build_scoped_quota_display, not here.
     # MAX users: show opus only (per your spec: "no need to show sonnet for max users")
     # Others: show sonnet
-    local has_scoped=false
-    echo "$usage_data" | jq -e '[.limits[]? | select(.kind == "weekly_scoped")] | length > 0' >/dev/null 2>&1 && has_scoped=true
-    if [ "$has_scoped" = false ]; then
+    if [ "$has_scoped" != true ]; then
         if [ "$user_tier" = "MAX" ]; then
             if [ "$opus_int" -gt 0 ] 2>/dev/null; then
                 local color=$(get_seven_day_color "$opus_int")
@@ -4045,7 +4031,6 @@ build_usage_display() {
 
 build_extra_usage_display() {
     local usage_data="$1"
-    local balance_data="${2:-}"
 
     if [ -z "$usage_data" ]; then
         echo ""
@@ -4054,12 +4039,12 @@ build_extra_usage_display() {
 
     local extra_present is_enabled monthly_limit used_credits utilization currency
     eval "$(echo "$usage_data" | jq -r '
-        @sh "extra_present=\(.extra_usage != null)",
-        @sh "is_enabled=\(.extra_usage.is_enabled // "")",
-        @sh "monthly_limit=\(if .extra_usage.monthly_limit == null then "null" else (.extra_usage.monthly_limit // "" | tostring) end)",
-        @sh "used_credits=\(.extra_usage.used_credits // "")",
-        @sh "utilization=\(.extra_usage.utilization // "")",
-        @sh "currency=\(.extra_usage.currency // "USD")"
+        @sh "extra_present=\(.extra_usage != null | tostring)",
+        @sh "is_enabled=\(.extra_usage.is_enabled // "" | tostring)",
+        @sh "monthly_limit=\(if .extra_usage.monthly_limit == null then "null" else (.extra_usage.monthly_limit // "" | tonumber? // "" | tostring) end | tostring)",
+        @sh "used_credits=\(.extra_usage.used_credits // "" | tonumber? // "" | tostring)",
+        @sh "utilization=\(.extra_usage.utilization // "" | tonumber? // "" | tostring)",
+        @sh "currency=\(.extra_usage.currency // "USD" | tostring)"
     ' 2>/dev/null)"
 
     [ "$extra_present" = "true" ] || {
@@ -4073,13 +4058,11 @@ build_extra_usage_display() {
     fi
 
     local balance_amount balance_currency auto_reload
-    if [ -n "$balance_data" ]; then
-        eval "$(echo "$balance_data" | jq -r '
-            @sh "balance_amount=\(.amount // "")",
-            @sh "balance_currency=\(.currency // "USD")",
-            @sh "auto_reload=\(.auto_reload_settings.enabled // false)"
-        ' 2>/dev/null)"
-    fi
+    eval "$(echo "$usage_data" | jq -r '
+        @sh "balance_amount=\(.spend.balance.amount_minor? // "" | tostring)",
+        @sh "balance_currency=\(.spend.balance.currency? // "USD" | tostring)",
+        @sh "auto_reload=\(.spend.auto_reload.enabled? // false | tostring)"
+    ' 2>/dev/null)"
 
     local balance_part=""
     if [ -n "$balance_amount" ] && [ "$balance_amount" != "null" ]; then
@@ -4136,24 +4119,28 @@ build_extra_usage_display() {
 # Sibling-account relief hint for shared-home fleets (deva): when THIS
 # account's 5h is pinned, a fresh sibling cache with a mostly-idle 5h window
 # is the actionable way out. Reads accounts/*/usage.cache — no credentials,
-# no fetches. Echoes "tag 5h[N%] free" for the idlest fresh sibling, or "".
+# no requests. Echoes "tag 5h[N%] free" for the idlest fresh sibling, or "".
 build_advisor_fleet_hint() {
     local accounts_dir="$1" self_tag="$2"
     [ -n "$accounts_dir" ] && [ -d "$accounts_dir" ] || return 0
-    local now best_tag="" best_util=101 dir tag fetched util age
-    now=$(date +%s)
+    local now best_tag="" best_util=101 dir tag fetched util ends age
+    now=${NOW:-$(date +%s)}
     for dir in "$accounts_dir"/*/; do
         [ -f "$dir/usage.cache" ] || continue
         tag=$(basename "$dir")
         [ "$tag" = "$self_tag" ] && continue
         # Reset before eval: a corrupt cache makes jq emit nothing, and the
         # previous sibling's numbers must not leak onto this tag.
-        fetched=0 util=""
+        fetched=0 util="" ends=""
         eval "$(jq -r '
-            @sh "fetched=\(.fetched_at // 0)",
-            @sh "util=\(.five_hour.utilization // "")"
+            @sh "fetched=\(.five_at // .fetched_at | if type == "number" then floor else 0 end | tostring)",
+            @sh "util=\(.five_hour.utilization // "" | tonumber? // "" | tostring)",
+            @sh "ends=\(.five_hour.resets_at // "" | tostring)"
         ' "$dir/usage.cache" 2>/dev/null)"
         [ -n "$util" ] || continue
+        # an ended window's number says nothing about the one running now
+        ends=$(_epoch_from_ts "$ends")
+        [ -z "$ends" ] || [ "$ends" -gt "$now" ] || continue
         age=$((now - ${fetched:-0}))
         [ "$age" -le "$ADVISOR_FLEET_FRESH_SECS" ] 2>/dev/null || continue
         util=$(printf '%.0f' "$util" 2>/dev/null) || continue
@@ -4309,7 +4296,7 @@ notice_render() {
 notice_first_seen() {
     local key="$1" state="$2" now="$3" ts=""
     if [ -f "$state" ]; then
-        ts=$(awk -F'\t' -v k="$key" '$1 == k { print $2; exit }' "$state" 2>/dev/null)
+        ts=$(awk -F'\t' -v k="$key" '$1 == k && $2 ~ /^[0-9]+$/ { print $2; exit }' "$state" 2>/dev/null)
     fi
     if [ -z "$ts" ]; then
         ts="$now"
@@ -4358,7 +4345,7 @@ notice_long_line() {
 # thing to say and says it once — two rows, not the same sentence twice at
 # two lengths.
 notice_flash_line() {
-    local records="$1" state="$2" now="${3:-$(date +%s)}"
+    local records="$1" state="$2" now="${3:-${NOW:-$(date +%s)}}"
     [ -n "$records" ] || return 0
     local pin_key="" first=1
     while IFS="$NOTICE_FS" read -r rank voice scope key hl short long; do
@@ -4387,24 +4374,44 @@ notice_flash_worth_row() {
     [ "${#1}" -ge "$NOTICE_FLASH_MIN_CHARS" ]
 }
 
+# The records whose number is not already on line 1. A notice earns a row by
+# carrying a fact the badges lack; its hl is that fact (`~05:18`, `~Tue
+# 22:00`, `/low-priority`), so an hl line 1 already prints — `5h capped ·
+# back ~04:00` beside `5h[cap@04:00]` — is the same number said twice.
+notice_new_facts() {
+    local records="$1" line1="$2" rank voice scope key hl short long tok
+    [ -n "$records" ] || return 0
+    while IFS="$NOTICE_FS" read -r rank voice scope key hl short long; do
+        [ -n "$key" ] || continue
+        tok="${hl#\~}"
+        [ -n "$tok" ] && [[ "$line1" == *"$tok"* ]] && continue
+        printf '%s\n' "$rank$NOTICE_FS$voice$NOTICE_FS$scope$NOTICE_FS$key$NOTICE_FS$hl$NOTICE_FS$short$NOTICE_FS$long"
+    done <<<"$records"
+}
+
 # Read the account's live numbers and emit every notice they justify.
 # Order below is the order the old advisor spoke in — pressure first, so the
 # `pressure` gate still mutes the "go heavier" family; rank decides what the
-# reader actually sees.
+# reader actually sees. Modes: auto (every voice but the calm budget, what
+# `check` reports), always (plus the budget), pressure (the statusline's
+# default row: `!` records only, and the readers that can only ever speak
+# `+` are not run at all).
 notice_collect() {
     local usage_data="$1" mode="${2:-auto}" current_model="${3:-}"
     NOTICE_RECS=()
     [ "$mode" = "off" ] && return 0
     [ -n "$usage_data" ] || return 0
+    local plus=1
+    [ "$mode" = "pressure" ] && plus=0
 
     local five_util five_reset seven_util seven_reset seven_present extra_enabled
     eval "$(echo "$usage_data" | jq -r '
-        @sh "five_util=\(.five_hour.utilization // 0)",
-        @sh "five_reset=\(.five_hour.resets_at // "")",
-        @sh "seven_util=\(.seven_day.utilization // 0)",
-        @sh "seven_reset=\(.seven_day.resets_at // "")",
-        @sh "seven_present=\(.seven_day.utilization != null)",
-        @sh "extra_enabled=\(.extra_usage.is_enabled // false)"
+        @sh "five_util=\(.five_hour.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "five_reset=\(.five_hour.resets_at // "" | tostring)",
+        @sh "seven_util=\(.seven_day.utilization // 0 | tonumber? // 0 | tostring)",
+        @sh "seven_reset=\(.seven_day.resets_at // "" | tostring)",
+        @sh "seven_present=\(.seven_day.utilization != null | tostring)",
+        @sh "extra_enabled=\(.extra_usage.is_enabled // false | tostring)"
     ' 2>/dev/null)"
 
     local five_int seven_int five_secs seven_secs now
@@ -4412,7 +4419,7 @@ notice_collect() {
     seven_int=$(printf '%.0f' "$seven_util" 2>/dev/null || echo 0)
     five_secs=$(get_reset_seconds "$five_reset")
     seven_secs=$(get_reset_seconds "$seven_reset")
-    now=$(date +%s)
+    now=${NOW:-$(date +%s)}
     local surplus=$((100 - seven_int))
 
     local pressure=0 week_slack=0
@@ -4423,7 +4430,7 @@ notice_collect() {
     local scope_name="" scope_int="" scope_secs="" alt_name="" alt_int=""
     if [ -n "$current_model" ]; then
         local model_lc scoped_tsv
-        model_lc=$(printf '%s' "$current_model" | tr '[:upper:]' '[:lower:]')
+        lower_v model_lc "$current_model"
         scoped_tsv=$(echo "$usage_data" | jq -r --arg m "$model_lc" '
             [.limits[]? | select(.kind == "weekly_scoped" and (.scope.model.display_name // "") != "")
              | (.scope.model.display_name | ascii_downcase) as $s
@@ -4460,6 +4467,7 @@ notice_collect() {
         local cur_reset=$(( ((now + seven_secs) + 150) / 300 * 300 ))
         local p_reset="" p_util="" p_at="" p_from="" p_to=""
         [ -f "$seen_file" ] && IFS=$'\t' read -r p_reset p_util p_at p_from p_to <"$seen_file"
+        case "$p_util$p_at" in *[!0-9]*) p_reset="" p_util="" p_at="" ;; esac
         if [ "$p_reset" = "$cur_reset" ] && [ -n "$p_util" ] \
            && [ "$seven_int" -le $((p_util - NOTICE_REBASE_DROP_PCT)) ] 2>/dev/null; then
             rebase_from="$p_util" rebase_to="$seven_int" rebase_at="$now"
@@ -4468,10 +4476,64 @@ notice_collect() {
             rebase_from="$p_from" rebase_to="$p_to" rebase_at="$p_at"
         fi
         if [ "$p_reset" != "$cur_reset" ] || [ "$p_util" != "$seven_int" ]; then
-            printf '%s\t%s\t%s\t%s\t%s\n' "$cur_reset" "$seven_int" "${rebase_at:-}" \
-                "${rebase_from:-}" "${rebase_to:-}" >"$seen_file.tmp.$$" 2>/dev/null \
-                && mv -f "$seen_file.tmp.$$" "$seen_file" 2>/dev/null || rm -f "$seen_file.tmp.$$"
+            write_file "$seen_file" "$cur_reset"$'\t'"$seven_int"$'\t'"${rebase_at:-}"$'\t'"${rebase_from:-}"$'\t'"${rebase_to:-}"
         fi
+    fi
+
+    # Limit-reset grants (`cedar_ember`), when Claude Code's own reading lists
+    # them. Read here, never redeemed: spending one is a click on claude.ai. A grant is
+    # live while it has resets left, has started, has not ended and is not
+    # paused. Kept: the soonest-ending grant (the one that can lapse), every
+    # grant that clears the 7d as `end:left` pairs (a wall needs one alive at
+    # its time), and whether a 7d or a model-scoped grant is spendable NOW.
+    # `seven_day_overage_included` matched the model-scoped weekly limit in
+    # every capture, so it is named after that model: inferred, not documented.
+    # Fields are split on \037, not a tab: tab is IFS whitespace, so `read`
+    # would fold an empty field (a null cooldown or start) into the next one.
+    # The jq runs only when the section is an object: a render is exec-budgeted,
+    # and every cache without grants (the bare answer: null) would pay it.
+    local g_end="" g_clears="" g_p7=0 g_ps=0 g7_pairs="" g7_now=0 gs_now=0 g_scope=""
+    local grant_rows="" grant_re='"cedar_ember":[[:space:]]*\{'
+    [[ "$usage_data" =~ $grant_re ]] && grant_rows=$(echo "$usage_data" | jq -r '
+        (.cedar_ember // {}) as $c | select($c | type == "object")
+        | ([.limits[]? | select(.kind == "weekly_scoped") | .scope.model.display_name // empty]
+           | unique | if length == 1 then .[0] else "" end) as $scoped
+        | ([($c.cooldown_until // ""), $scoped] | join("\u001f")),
+          ($c.grants // [] | .[]?
+           | select(type == "object" and ((.paused // false) | not) and ((.resets_left // 0) > 0))
+           | [(.ends_at // ""), (.starts_at // ""), .resets_left, ((.clears // []) | join(",")),
+              (if .usable_now == true then 1 else 0 end),
+              ((.percent_used.seven_day // 0) + 0.5 | floor),
+              ((.percent_used.seven_day_overage_included // 0) + 0.5 | floor)]
+           | map(tostring) | join("\u001f"))' 2>/dev/null)
+    if [ -n "$grant_rows" ]; then
+        local g_line g_first=1 g_cool="" ge gs gleft gclears gusable gp7 gps
+        while IFS= read -r g_line; do
+            if [ "$g_first" = 1 ]; then
+                g_first=0
+                IFS=$'\037' read -r g_cool g_scope <<<"$g_line"
+                g_cool=$(_epoch_from_ts "$g_cool")
+                lower_v g_scope "$g_scope"
+                continue
+            fi
+            IFS=$'\037' read -r ge gs gleft gclears gusable gp7 gps <<<"$g_line"
+            ge=$(_epoch_from_ts "$ge")
+            gs=$(_epoch_from_ts "$gs")
+            [ -n "$ge" ] && [ "$ge" -gt "$now" ] 2>/dev/null || continue
+            [ -n "$gs" ] && [ "$gs" -gt "$now" ] 2>/dev/null && continue
+            if [ -z "$g_end" ] || [ "$ge" -lt "$g_end" ]; then
+                g_end="$ge" g_clears="$gclears" g_p7="$gp7" g_ps="$gps"
+            fi
+            # the server's usable_now, unless the account-wide cooldown still runs
+            [ -n "$g_cool" ] && [ "$g_cool" -gt "$now" ] 2>/dev/null && gusable=0
+            case ",$gclears," in *,seven_day,*)
+                g7_pairs="${g7_pairs:+$g7_pairs }$ge:$gleft"
+                [ "$gusable" = 1 ] && g7_now=1 ;;
+            esac
+            case ",$gclears," in *,seven_day_overage_included,*)
+                [ "$gusable" = 1 ] && gs_now=1 ;;
+            esac
+        done <<<"$grant_rows"
     fi
 
     # --- pressure: a wall between here and a reset -------------------------
@@ -4484,19 +4546,33 @@ notice_collect() {
         local back_str
         back_str=$(_fmt_epoch $((now + scope_secs)) '%a %H:%M')
         if [ -n "$back_str" ]; then
-            local alt_part=""
+            local alt_part="" grant_part=""
             [ -n "$alt_ab" ] && [ -n "$alt_int" ] && alt_part=" · ${alt_ab} ${alt_int}% still open"
+            [ "$gs_now" = 1 ] && grant_part=" · a limit reset clears it now (${GRANT_REDEEM_AT})"
             notice_add 100 '!red' fb "fb.capped.${scope_ab}" "~${back_str}" \
                 "${scope_ab} capped ~${back_str}" \
-                "${scope_ab} capped · back ~${back_str}${alt_part}"
+                "${scope_ab} capped · back ~${back_str}${alt_part}${grant_part}"
             pressure=1
         fi
+    fi
+
+    # The week is spent and a limit reset could clear it right now. Line 1
+    # already says `cap`; what it cannot say is that the wall has a door.
+    # Never offered for a 5h wall: that one lifts within hours on its own.
+    if [ "$seven_int" -ge 100 ] && [ "$g7_now" = 1 ] \
+       && [ -n "$seven_secs" ] && [ "$seven_secs" -gt 0 ] 2>/dev/null; then
+        local wk_back
+        wk_back=$(_fmt_epoch $((now + seven_secs)) '%a %H:%M')
+        notice_add 98 '!red' 7d "7d.capped.reset" "limit reset" \
+            "7d capped · limit reset clears it" \
+            "7d capped until ${wk_back} · a limit reset clears it now (${GRANT_REDEEM_AT})"
+        pressure=1
     fi
 
     # A spent 5h window is a wall, not merely a high reading. Claude Code can
     # now offer /low-priority to bypass this SESSION wall against the weekly
     # pool, but the offer is gated and its separate allowance is not exposed
-    # to either statusline input or /api/oauth/usage. Name it only when this
+    # to statusline input or in the usage payload. Name it only when this
     # session's transcript proves the offer. If the local command enabled the
     # mode, the wall is resolved and the remaining weekly pool is the fact.
     # A fresh sibling account ranks above both later: it avoids the queue and
@@ -4567,7 +4643,7 @@ notice_collect() {
     if [ -n "$scope_int" ] && [ "$scope_int" -gt 0 ] && [ "$scope_int" -lt 100 ] 2>/dev/null \
        && [ -n "$scope_secs" ] && [ "$scope_secs" -gt "$SEVEN_DAY_RECOVERY_SECS" ] 2>/dev/null; then
         local sc_cap="" sc_prof_lc
-        sc_prof_lc=$(scoped_profile_name | tr '[:upper:]' '[:lower:]')
+        lower_v sc_prof_lc "$(scoped_profile_name)"
         if [ -n "$sc_prof_lc" ] && [ "$sc_prof_lc" = "$scope_name" ]; then
             local sw_level sw_gap
             read -r sw_level sw_gap <<<"$(scoped_forecast "$scope_int" "$scope_secs")"
@@ -4633,20 +4709,67 @@ notice_collect() {
             else
                 tail="then hard stop"
             fi
+            # A grant alive at the wall replaces the stop; one that ends
+            # before it is named, because it is gone by then.
+            local short_tail="${tail#then }" pair g_after=0 g_after_end="" g_before=""
+            for pair in $g7_pairs; do
+                if [ "${pair%%:*}" -gt "$dry_epoch" ]; then
+                    g_after=$((g_after + ${pair#*:}))
+                    { [ -z "$g_after_end" ] || [ "${pair%%:*}" -lt "$g_after_end" ]; } && g_after_end="${pair%%:*}"
+                elif [ -z "$g_before" ] || [ "${pair%%:*}" -lt "$g_before" ]; then
+                    g_before="${pair%%:*}"
+                fi
+            done
+            if [ "$g_after" -gt 0 ]; then
+                short_tail="limit reset"
+                tail="then a limit reset clears it (${g_after} left, until $(_fmt_epoch "$g_after_end" '%a %H:%M'))"
+            elif [ -n "$g_before" ]; then
+                tail="${tail} · limit reset ends ~$(_fmt_epoch "$g_before" '%a %H:%M') first"
+            fi
             [ "$sev_level" = "red" ] && voice='!red'
             if [ -n "$dry_str" ]; then
                 notice_add 85 "$voice" 7d "7d.${sev_verb}.${dry_str}" "~${dry_str}" \
-                    "7d ${sev_verb} ~${dry_str} · ${tail#then }" \
+                    "7d ${sev_verb} ~${dry_str} · ${short_tail}" \
                     "7d ${sev_verb} ~${dry_str}, ${gap_str} before reset · ${tail}"
                 pressure=1
             fi
         fi
     fi
 
+    # A limit reset about to end unused is a wall of its own: what it would
+    # hand back is lost at a known time, and before this the only place that
+    # said so was the claude.ai settings page. Own scope, so it never
+    # displaces a window's notice; it outranks a 5h cap once it is red,
+    # because the cap lifts and the grant does not come back. It does not set
+    # `pressure`: a grant about to lapse argues for spending, not saving.
+    if [ -n "$g_end" ] && [ $((g_end - now)) -le "$NOTICE_GRANT_WARN_SECS" ] 2>/dev/null; then
+        local g_str g_rank=86 g_voice='!yellow' g_gap="" g_what=""
+        g_str=$(_fmt_epoch "$g_end" '%a %H:%M')
+        if [ $((g_end - now)) -le "$NOTICE_GRANT_URGENT_SECS" ]; then
+            g_rank=97 g_voice='!red'
+        fi
+        if [ -n "$seven_secs" ] && [ $((now + seven_secs)) -gt "$g_end" ] 2>/dev/null; then
+            g_gap=", $(format_duration $(( (now + seven_secs - g_end) * 1000 ))) before 7d reset"
+        fi
+        case ",$g_clears," in *,seven_day,*) [ "$g_p7" -gt 0 ] 2>/dev/null && g_what="7d ${g_p7}%" ;; esac
+        case ",$g_clears," in *,seven_day_overage_included,*)
+            if [ "$g_ps" -gt 0 ] 2>/dev/null; then
+                local g_sab="scoped"
+                [ -n "$g_scope" ] && g_sab=$(model_scope_abbrev "$g_scope")
+                g_what="${g_what:+$g_what, }${g_sab} ${g_ps}%"
+            fi ;;
+        esac
+        if [ -n "$g_str" ]; then
+            notice_add "$g_rank" "$g_voice" reset "reset.expires.${g_end}.${g_rank}" "~${g_str}" \
+                "reset expires ~${g_str}" \
+                "limit reset expires ~${g_str} unused${g_gap} · ${g_what:+clears ${g_what} · }${GRANT_REDEEM_AT}"
+        fi
+    fi
+
     # --- the week's mechanism: what the numbers MEAN together --------------
 
     # The denominator moved under us.
-    if [ -n "$rebase_at" ] && [ -n "$rebase_from" ] && [ -n "$rebase_to" ]; then
+    if [ "$plus" = 1 ] && [ -n "$rebase_at" ] && [ -n "$rebase_from" ] && [ -n "$rebase_to" ]; then
         notice_add 80 '+' 7d "7d.rebase.${rebase_at}" "${rebase_from}%→${rebase_to}%" \
             "7d rebased ${rebase_from}%→${rebase_to}%" \
             "7d fell ${rebase_from}%→${rebase_to}% inside one window · plan change or an out-of-band reset; the ledger still draws the old period"
@@ -4659,12 +4782,16 @@ notice_collect() {
     if [ -n "$scope_int" ] && [ "$scope_int" -lt 100 ] 2>/dev/null \
        && [ "$scope_int" -ge "$NOTICE_SCOPE_MIN_PCT" ] \
        && [ $((scope_int - seven_int)) -ge "$NOTICE_SCOPE_LEAD_PCT" ] 2>/dev/null; then
-        local steer_short steer_long steer_voice='+'
+        local steer_short steer_long steer_voice='+' steer_hl="${scope_ab} ${scope_int}%"
         steer_short="${scope_ab} ${scope_int}% vs 7d ${seven_int}%"
         steer_long="${scope_ab} weekly ${scope_int}% against 7d ${seven_int}%"
-        # a projected wall makes this pressure, not an invitation
+        # A projected wall makes this pressure, not an invitation — and the
+        # pin then carries the wall, the one number line 1 does not show
+        # (both percentages already sit there as fb[..] and 7d[..]).
         if [ -n "$sc_str" ]; then
             steer_voice="$sc_voice"
+            steer_hl="~${sc_str}"
+            steer_short="${scope_ab} caps ~${sc_str}"
             steer_long="${steer_long}, dry ~${sc_str}"
             pressure=1
         fi
@@ -4676,7 +4803,7 @@ notice_collect() {
             steer_short="${steer_short} · spread the load"
             steer_long="${steer_long}, so spread the bulk while the week still has room"
         fi
-        notice_add 78 "$steer_voice" fb "fb.steer.$((scope_int / 5))" "${scope_ab} ${scope_int}%" \
+        notice_add 78 "$steer_voice" fb "fb.steer.$((scope_int / 5))" "$steer_hl" \
             "$steer_short" "$steer_long"
         fb_spoken=1
     fi
@@ -4702,7 +4829,7 @@ notice_collect() {
     # Rank 58: above the 5h tail, below the fleet hint, and never above the
     # 7d pressure that CAUSES it. The pairing this is built for is the dry
     # warning pinned on row 2 with the strand flashing on row 3.
-    if [ -z "$sc_str" ] && [ -z "$rebase_at" ] \
+    if [ "$plus" = 1 ] && [ -z "$sc_str" ] && [ -z "$rebase_at" ] \
        && [ -n "$scope_int" ] && [ "$scope_int" -ge "$SCOPE_MIX_MIN_SCOPE" ] 2>/dev/null \
        && [ "$scope_int" -lt 100 ] 2>/dev/null \
        && [ "$seven_int" -ge "$SCOPE_MIX_MIN_7D" ] && [ "$seven_int" -lt 100 ] \
@@ -4733,7 +4860,7 @@ notice_collect() {
     # feasibility-checked against the learned pct_per_window ratio: burning
     # is rate-capped by the 5h mechanism, so "spend it" appears only when
     # full-tilt burn can actually consume the surplus.
-    if [ "$seven_int" -gt 0 ] && [ -n "$seven_secs" ] && [ "$seven_secs" -gt 0 ] 2>/dev/null \
+    if [ "$plus" = 1 ] && [ "$seven_int" -gt 0 ] && [ -n "$seven_secs" ] && [ "$seven_secs" -gt 0 ] 2>/dev/null \
        && [ "$seven_secs" -le "$ADVISOR_EXPIRY_HORIZON_SECS" ] 2>/dev/null \
        && [ "$surplus" -ge "$ADVISOR_SURPLUS_MIN_PCT" ]; then
         local when tail="" ppw reachable=""
@@ -4794,7 +4921,7 @@ notice_collect() {
 
     # Fleet relief: once this account's 5h is spent, the useful fact is which
     # sibling isn't.
-    if [ "$five_int" -ge 90 ] && [ -n "${ACCOUNT_TAG:-}" ]; then
+    if [ "$plus" = 1 ] && [ "$five_int" -ge 90 ] && [ -n "${ACCOUNT_TAG:-}" ]; then
         local hint
         hint=$(build_advisor_fleet_hint "${STATUSLINE_HOME}/accounts" "$ACCOUNT_TAG")
         if [ -n "$hint" ]; then
@@ -4809,7 +4936,7 @@ notice_collect() {
     # only in an engaged, unsqueezed session — it reaches exactly the person
     # who can act on it and never nags an idle one. Muted right after a
     # rebase: the learned walk still describes the old denominator.
-    if [ "$pressure" = 0 ] && [ -z "$rebase_at" ] && [ "$seven_int" -gt 0 ] \
+    if [ "$plus" = 1 ] && [ "$pressure" = 0 ] && [ -z "$rebase_at" ] && [ "$seven_int" -gt 0 ] \
        && [ "$five_int" -ge "$ADVISOR_UNDERUSE_MIN_5H" ] && [ "$five_int" -lt 80 ] 2>/dev/null \
        && [ -n "$seven_secs" ] && [ "$seven_secs" -gt "$ADVISOR_EXPIRY_HORIZON_SECS" ] 2>/dev/null; then
         local elapsed7=$((SEVEN_DAY_WINDOW_SECS - seven_secs))
@@ -4835,7 +4962,7 @@ notice_collect() {
     # capacity: the weekly pool can only be spent through 5h windows, so a
     # half-used window is throughput you cannot get back. Hence the gate on
     # week_slack, set by the surplus / last-window / underuse readers above.
-    if [ "$week_slack" = 1 ] && [ "$pressure" = 0 ] \
+    if [ "$plus" = 1 ] && [ "$week_slack" = 1 ] && [ "$pressure" = 0 ] \
        && [ -n "$five_secs" ] && [ "$five_secs" -gt 0 ] 2>/dev/null \
        && [ "$five_secs" -le "$NOTICE_TAIL_SECS" ] 2>/dev/null \
        && [ "$five_int" -gt 0 ] && [ $((100 - five_int)) -ge "$NOTICE_TAIL_MIN_UNUSED" ]; then
@@ -4932,6 +5059,17 @@ notice_collect() {
         fi
     fi
 
+    # pressure: the `!` voice alone (a reader above may still speak `+`, the
+    # steering notice and lower-priority-active among them)
+    if [ "$plus" = 0 ] && [ "${#NOTICE_RECS[@]}" -gt 0 ]; then
+        local rec voice_f kept=()
+        for rec in "${NOTICE_RECS[@]}"; do
+            voice_f="${rec#*"$NOTICE_FS"}"
+            [[ "${voice_f%%"$NOTICE_FS"*}" == '!'* ]] && kept+=("$rec")
+        done
+        NOTICE_RECS=("${kept[@]}")
+    fi
+
     notice_ranked
 }
 
@@ -4942,31 +5080,17 @@ build_advisor_line() {
     notice_pin_line "$(notice_collect "$usage_data" "$mode" "$current_model")"
 }
 
-get_user_tier() {
-    local tier=""
-    local profile_cache="${CLAUDE_ACCOUNT_DIR:-$CLAUDE_CACHE_DIR}/profile.cache"
-    if [ -f "$profile_cache" ]; then
-        local org_type=$(jq -r '.organization.organization_type // empty' "$profile_cache" 2>/dev/null)
-        case "$org_type" in
-        "claude_max")        tier="MAX" ;;
-        "claude_pro")        tier="PRO" ;;
-        "claude_enterprise") tier="ENT" ;;
-        "claude_team")       tier="TEAM" ;;
-        esac
-    fi
-    if [ -z "$tier" ]; then
-        local cred_file="$CLAUDE_HOME/.claude/.credentials.json"
-        if [ -f "$cred_file" ]; then
-            local sub_type=$(jq -r '.claudeAiOauth.subscriptionType // empty' "$cred_file" 2>/dev/null)
-            case "$sub_type" in
-            "claude_max")        tier="MAX" ;;
-            "claude_pro")        tier="PRO" ;;
-            "claude_enterprise") tier="ENT" ;;
-            "claude_team")       tier="TEAM" ;;
-            esac
-        fi
-    fi
-    echo "$tier"
+get_user_tier() { # get_user_tier [subscriptionType of the live login]
+    local plan="${1:-}" profile_cache="${CLAUDE_ACCOUNT_DIR:-$CLAUDE_CACHE_DIR}/profile.cache"
+    [ -z "$plan" ] && [ -f "$profile_cache" ] \
+        && plan=$(jq -r '.organization.organization_type // empty' "$profile_cache" 2>/dev/null)
+    case "${plan#claude_}" in
+    max)        echo "MAX" ;;
+    pro)        echo "PRO" ;;
+    enterprise) echo "ENT" ;;
+    team)       echo "TEAM" ;;
+    *)          echo "" ;;
+    esac
 }
 
 build_user_info() {
@@ -5011,13 +5135,20 @@ build_user_info() {
     fi
 }
 
+# basename(1) without the exec: trailing slashes stripped, "/" stays "/".
+_basename() {
+    local p="$1"
+    while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+    if [ "$p" = "/" ]; then printf '/'; else printf '%s' "${p##*/}"; fi
+}
+
 build_display_path() {
     local working_dir="${current_dir:-$cwd}"
     local home_dir="${HOME:-/home/$(whoami)}"
 
     case "$path_display" in
     "project")
-        echo "$(basename "$working_dir")"
+        echo "$(_basename "$working_dir")"
         ;;
     "cwd")
         if [[ "$working_dir" == "$home_dir"/* ]]; then
@@ -5033,16 +5164,16 @@ build_display_path() {
         if [ -n "$project_dir" ] && [[ "$working_dir" == "$project_dir"* ]]; then
             local rel_path="${working_dir#$project_dir}"
             if [ -n "$rel_path" ]; then
-                echo "$(basename "$project_dir")${rel_path}"
+                echo "$(_basename "$project_dir")${rel_path}"
             else
-                echo "$(basename "$project_dir")"
+                echo "$(_basename "$project_dir")"
             fi
         else
-            echo "$(basename "$working_dir")"
+            echo "$(_basename "$working_dir")"
         fi
         ;;
     *)
-        echo "$(basename "$working_dir")"
+        echo "$(_basename "$working_dir")"
         ;;
     esac
 }
@@ -5251,12 +5382,17 @@ is_1m_model() {
 # (not extra text — the absolute NNNk was redundant with the bar's own
 # percentage): yellow past 200k, red past 800k. Echoes 0 / 1 (yellow) / 2
 # (red). Sized from the CLI's recache_tokens_if_cold when it sends one
-# (2.1.251+), else the live context (ctx_size × context_pct) — see
+# (2.1.251+), else its total_input_tokens — the absolute prefix. Only a
+# payload with neither falls back to ctx_size × context_pct, which stopped
+# being tokens in 2.1.336 (the percentage now counts toward the auto-compact
+# window: 50% of a 400k window on a 1M model is 200k, not 500k) — see
 # is_1m_model for why exceeds_200k_tokens is not a valid signal here either.
 rewrite_exposure_level() {
     local abs=""
     if [ -n "$pc_recache_if_cold" ] && [ "$pc_recache_if_cold" -gt 0 ] 2>/dev/null; then
         abs="$pc_recache_if_cold"
+    elif [[ "${ctx_total_in:-}" =~ ^[0-9]+$ ]]; then
+        abs="$ctx_total_in"
     else
         local size="${ctx_size:-1000000}"
         if [ -n "$context_pct" ] && [ "$size" -gt 0 ] 2>/dev/null; then
@@ -5272,14 +5408,24 @@ rewrite_exposure_level() {
     fi
 }
 
-# The [1m] tag itself is now constant — band pressure is the bar's job.
-build_1m_tag() {
-    echo "[1m]"
+# The window tag names the exception, never the rule. Every family runs a 1M
+# window now (471 of 471 payloads in one day of 2.1.337), so a constant
+# `[1m]` said nothing and cost four columns of line 1. What is worth a tag
+# is a session running BELOW its family's default — Fable with
+# CLAUDE_CODE_DISABLE_1M_CONTEXT=1 — where the bar's percentage is of a
+# smaller window than the name implies: `[200k]`. Only a window the CLI
+# reported decides; with none there is nothing to contradict.
+build_window_tag() {
+    [ -n "$ctx_size" ] && [ "$ctx_size" -gt 0 ] 2>/dev/null || return 0
+    local family_default
+    family_default=$(get_context_limit "$model_id")
+    [ "$ctx_size" -lt "$family_default" ] 2>/dev/null || return 0
+    printf '[%sk]' "$((ctx_size / 1000))"
 }
 
 # Subcommand dispatch. Sits here on purpose: every function a subcommand
-# needs is defined above, and none of the per-session render work (fetches,
-# state writes, component building) has started below. Subcommands are
+# needs is defined above, and none of the per-session render work (the
+# background pass, state writes, component building) has started below. Subcommands are
 # read-only against the state dir.
 if [ -n "$subcommand" ]; then
     case "$subcommand" in
@@ -5406,13 +5552,18 @@ context_pct=""
 # One state file drives every component's +X/-X change flash (see delta_flash).
 flash_state_file="$CLAUDE_CACHE_DIR/${stdin_session_id:-global}_flash_seen"
 
-# Primary: use pre-calculated percentage from CLI (v2.1.132+)
+# Primary: the CLI's own percentage (v2.1.132+). Since 2.1.336 it counts
+# toward the auto-compact window, like /context — the bar shows that, and
+# nothing on it claims to be the full window. A null reading from a CLI that
+# sends context_window_size (before the first response, right after /compact:
+# total_input_tokens 0, current_usage null) is no reading, and draws no bar:
+# the transcript tail would still hold the pre-compact usage.
 if [ -n "$ctx_pct" ]; then
     context_pct=$(printf '%.0f' "$ctx_pct" 2>/dev/null || echo 0)
     debug_log "CONTEXT (stdin): pct=$context_pct size=${ctx_size:-?}"
-# Fallback: parse transcript for older CLI versions
-elif [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
-    debug_log "CONTEXT (transcript fallback): $transcript_path"
+# Fallback: parse the transcript, only for CLIs that predate the window fields
+elif [ -z "$ctx_size" ] && [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
+    debug_log "CONTEXT (transcript fallback)"
     context_limit="${context_limit_override:-${ctx_size:-$(get_context_limit "$model_id")}}"
     latest_usage=$(tail -20 "$transcript_path" 2>/dev/null | jq -r '
         select(.type=="assistant" and .message.usage) |
@@ -5429,10 +5580,11 @@ elif [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
     fi
 fi
 
-# Append the constant 1M-context tag; rewrite exposure colors the bar.
-if is_1m_model; then
-    model_text="${model_text}$(build_1m_tag)"
-fi
+# The window tag rides beside the name only when the window is smaller than
+# the family's default (see build_window_tag); it is kept apart from
+# model_text because the width ladder may drop it. Rewrite exposure colors
+# the bar.
+model_tag=$(build_window_tag)
 
 # Render at a real 0% too (empty bar), not just >0: after /compact the CLI
 # reports used_percentage=0 for the reset window, and hiding the bar there
@@ -5527,15 +5679,10 @@ effort_color() {
 }
 
 model_suffix=""
-# Attach the effort/fast tag directly when the model already ends in a ']'
-# bracket (e.g. fabl5[1m]) — the bracket is the visual separator, so
-# fabl5[1m]XH reads clean. Otherwise keep a space (opus4.8 XH).
-suffix_sep=" "
-[[ "$model_text" == *"]" ]] && suffix_sep=""
 if [ "$fast_mode" = "true" ]; then
-    model_suffix="${suffix_sep}${DIM}fast${RESET}"
+    model_suffix="${DIM}fast${RESET}"
 elif [ -n "$effort_level" ] && [ "$effort_level" != "high" ]; then
-    model_suffix="${suffix_sep}$(effort_color "$effort_level")$(abbrev_effort "$effort_level")${RESET}"
+    model_suffix="$(effort_color "$effort_level")$(abbrev_effort "$effort_level")${RESET}"
 fi
 
 cache_indicator=""
@@ -5544,16 +5691,45 @@ if [ "$cache_display_mode" != "off" ] && { [ -n "$pc_present" ] || [ -n "$cache_
     cache_ttl_class=$(infer_cache_ttl_class "$cache_creation_1h_tokens" "$cache_creation_5m_tokens")
     if [ -n "$pc_present" ]; then
         cache_health=$(get_cache_health_cli "$cache_read_tokens" "$cache_creation_tokens" "$cache_state_file" "${pc_ttl:-$cache_ttl_class}" "$pc_expires_at" "$pc_misses" "$pc_rebuilds" "$pc_miss_recache" "$pc_last_miss_at")
-        debug_log "CACHE HEALTH (cli ledger): state=$cache_health misses=$pc_misses rebuilds=$pc_rebuilds recache=$pc_miss_recache ttl=$pc_ttl expires=$pc_expires_at cold=$pc_recache_if_cold"
+        # The CLI says the cache is dead (warm false, one was observed): the
+        # frame Claude Code draws at expires_at names what the next turn
+        # re-caches. A miss being held still speaks first — it already paid.
+        if [ "$pc_warm" = "false" ] && [ "$pc_observed" = "true" ] && [ "${cache_health%%|*}" != "break" ] \
+            && [ "${pc_recache_if_cold:-0}" -ge "$CACHE_BREAK_MIN_TOKENS" ] 2>/dev/null; then
+            IFS='|' read -r _ cold_ttl cold_anchor _ <<<"$cache_health"
+            cache_health="cold|${cold_ttl}|${cold_anchor}|${pc_recache_if_cold}"
+        fi
+        debug_log "CACHE HEALTH (cli ledger): state=$cache_health misses=$pc_misses rebuilds=$pc_rebuilds recache=$pc_miss_recache ttl=$pc_ttl expires=$pc_expires_at cold=$pc_recache_if_cold warm=$pc_warm"
     else
         cache_health=$(get_cache_health "$cache_read_tokens" "$cache_creation_tokens" "$uncached_input_tokens" "$cache_state_file" "$cache_ttl_class" "$cache_creation_1h_tokens" "$cache_creation_5m_tokens")
         debug_log "CACHE HEALTH: state=$cache_health read=$cache_read_tokens creation=$cache_creation_tokens uncached=$uncached_input_tokens ttl=$cache_ttl_class"
     fi
     cache_indicator_text=$(build_cache_indicator "$cache_health" "$cache_display_mode")
     [ -n "$cache_indicator_text" ] && cache_indicator=" ${cache_indicator_text}"
+    # Why it missed belongs to the long form (row 3), never to line 1: the
+    # badge carries the size, the cause is what the reader can act on
+    # (messages rewritten, tools changed) against what they cannot (TTL,
+    # server side).
+    if [ "${cache_health%%|*}" = "break" ] && [ -n "$pc_miss_cause" ]; then
+        IFS='|' read -r _ _ _ miss_tokens <<<"$cache_health"
+        miss_size=""
+        [ "${miss_tokens:-0}" -ge 1000 ] 2>/dev/null && miss_size="$((miss_tokens / 1000))k"
+        cache_miss_long="cache miss${miss_size:+ $miss_size} · ${pc_miss_cause}"
+    fi
 fi
 
-model_component="${model_color}${model_text}${RESET}${model_suffix}${context_info}${cache_indicator}"
+# Line 1's model block from its parts: name, window tag, effort, the bar, the
+# cache badge, then the model-scoped weekly badge once the quota block has
+# read it. A function because the width ladder rebuilds it without the tag.
+# The effort/fast tag attaches straight to a closing ']' (fabl5[200k]xh —
+# the bracket is the separator) and takes a space otherwise (opus4.8 xh).
+scoped_display=""
+assemble_model_component() {
+    local sep=" "
+    [[ "$model_text$model_tag" == *"]" ]] && sep=""
+    model_component="${model_color}${model_text}${model_tag}${RESET}${model_suffix:+$sep$model_suffix}${context_info}${cache_indicator}${scoped_display:+ $scoped_display}"
+}
+assemble_model_component
 activity_component=""
 time_component=""
 cost_component=""
@@ -5576,13 +5752,15 @@ if [ "${api_duration_ms:-0}" -gt 0 ] 2>/dev/null; then
 fi
 
 # Render cost only when it rounds to >= $0.01. A string blocklist ("0"/"0.00")
-# let 0.0 and sub-cent values through as "$0". `-v` keeps the (untrusted) value
-# as awk data, never program text.
-if awk -v c="${cost_usd:-0}" 'BEGIN{exit !((c+0)>=0.005)}' 2>/dev/null; then
-    cost_formatted=$(printf "%.2f" "$cost_usd" | sed 's/\.00$//')
-    cost_component="${DIM}\$${cost_formatted}${RESET}"
+# let 0.0 and sub-cent values through as "$0". The rounding is printf's own,
+# so cents and the dollar figure can never disagree; a value printf will not
+# read as a number renders nothing.
+cost_formatted=""
+printf -v cost_formatted '%.2f' "${cost_usd:-0}" 2>/dev/null || cost_formatted=""
+if [[ "$cost_formatted" =~ ^[0-9]+\.[0-9]{2}$ ]] && [ "$cost_formatted" != "0.00" ]; then
+    cost_component="${DIM}\$${cost_formatted%.00}${RESET}"
     # Change flash in cents: $7.53+.12 (dollars only when the jump is >= $1).
-    cost_cents=$(awk -v c="${cost_usd:-0}" 'BEGIN{printf "%d", (c*100)+0.5}' 2>/dev/null)
+    cost_cents=$((10#${cost_formatted%.*} * 100 + 10#${cost_formatted#*.}))
     cost_delta=$(delta_flash cost "$cost_cents" "$flash_state_file")
     if [ "${cost_delta:-0}" -ne 0 ] 2>/dev/null; then
         cost_sign="+"
@@ -5606,182 +5784,137 @@ extra_component=""
 user_component=""
 user_tier=""
 
-session_id=$(echo "$input" | jq -r '.session_id // ""' 2>/dev/null || echo "")
+session_id="$stdin_session_id"
 
-# OAuth gate: skip quota/user entirely when using API key or custom base URL
-# The /api/oauth/usage endpoint only works with OAuth tokens at api.anthropic.com
-_may_have_oauth=false
+# Quota/user only for a claude.ai login: with an API key or a custom base URL
+# the account's plan limits are not what this session spends.
+_show_quota=false
+login_uuid="" account_uuid="" account_sub="" account_tier=""
 if [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$ANTHROPIC_AUTH_TOKEN" ]; then
-    debug_log "oauth_gate: API key auth detected, skipping quota/user"
-    _may_have_oauth=false
+    debug_log "quota_gate: API key auth detected, skipping quota/user"
 elif [ -n "$ANTHROPIC_BASE_URL" ]; then
-    debug_log "oauth_gate: custom base URL ($ANTHROPIC_BASE_URL), skipping quota/user"
-    _may_have_oauth=false
-elif [ -f "$CLAUDE_HOME/.claude/.credentials.json" ]; then
-    # Only set true if the file actually contains an OAuth access token
-    if jq -e '.claudeAiOauth.accessToken // empty' "$CLAUDE_HOME/.claude/.credentials.json" >/dev/null 2>&1; then
-        _may_have_oauth=true
-    else
-        debug_log "oauth_gate: credentials file exists but no OAuth token"
+    debug_log "quota_gate: custom base URL set, skipping quota/user"
+else
+    if [ -f "$CLAUDE_HOME/.claude/.credentials.json" ]; then
+        # Who is signed in, never the tokens: jq hands back ids and plan names,
+        # and only when a login is there at all.
+        if _login=$(jq -re '.claudeAiOauth | select((.accessToken // "") != "")
+                | @sh "login_uuid=\(.accountUuid // "" | tostring) account_sub=\(.subscriptionType // "" | tostring) account_tier=\(.rateLimitTier // "" | tostring)"' \
+                "$CLAUDE_HOME/.claude/.credentials.json" 2>/dev/null); then
+            _show_quota=true
+            eval "$_login"
+        fi
+        unset _login
+    elif command -v security >/dev/null 2>&1; then
+        _show_quota=true  # macOS: the login is in the Keychain, which nothing here opens
     fi
-elif command -v security >/dev/null 2>&1; then
-    _may_have_oauth=true  # macOS Keychain might have it
+    # Claude Code sends rate_limits to subscribers only: proof enough
+    [ -n "$rl_five_pct$rl_seven_pct" ] && _show_quota=true
 fi
 
-if [ -n "$session_id" ] && [ "$_may_have_oauth" = true ]; then
-    user_tier=$(get_user_tier)
+if [ -n "$session_id" ] && [ "$_show_quota" = true ]; then
+    user_tier=$(get_user_tier "$account_sub")
 
-    # Quota component (needs tier to decide opus vs sonnet)
     # Account-scoped: one shared usage.cache serves all concurrent sessions.
     cache_file="$CLAUDE_ACCOUNT_DIR/usage.cache"
-    lock_file="$CLAUDE_ACCOUNT_DIR/usage.lock"
-    err_file="$CLAUDE_ACCOUNT_DIR/usage.err"
     # Per-session bump state: the "+N" flash compares against what THIS
     # statusline last rendered (same lifecycle as _cache_health).
     quota_state_file="$CLAUDE_CACHE_DIR/${stdin_session_id:-global}_quota_seen"
 
-    five_int=0
-    seven_int_cache=0
-    should_fetch=false
-    if [ ! -f "$cache_file" ]; then
-        should_fetch=true
-    else
-        eval "$(jq -r '
-            @sh "fetched_at=\(.fetched_at // 0)",
-            @sh "five_util=\(.five_hour.utilization // 0)",
-            @sh "seven_util_cache=\(.seven_day.utilization // 0)"
-        ' "$cache_file" 2>/dev/null)"
-        age=$(($(date +%s) - fetched_at))
-        five_int=$(printf '%.0f' "$five_util" 2>/dev/null || echo 0)
-        seven_int_cache=$(printf '%.0f' "$seven_util_cache" 2>/dev/null || echo 0)
-        stdin_rate_limits=0
-        if [ -n "$rl_five_pct" ] || [ -n "$rl_seven_pct" ]; then
-            stdin_rate_limits=1
+    usage_cached=""
+    [ -f "$cache_file" ] && { usage_cached=$(<"$cache_file"); } 2>/dev/null
+    stdin_news=0
+    if [ -n "$rl_five_pct$rl_seven_pct" ] && stdin_is_news "$session_id" "$api_duration_ms"; then
+        stdin_news=1
+    fi
+
+    # Whose numbers are these? The credentials file says, where it can. On macOS
+    # it is .claude.json, too big to open on every render: only when there is a
+    # response to file under a name. Else, and always for a tagged account whose
+    # credentials do not say, the profile the last pass wrote.
+    [[ "$login_uuid" =~ ^[A-Za-z0-9._-]+$ ]] || login_uuid=""
+    account_uuid="$login_uuid"
+    if [ -z "$account_uuid" ] && [ -z "$ACCOUNT_TAG" ] && [ "$stdin_news" = 1 ]; then
+        account_uuid=$(jq -r '.oauthAccount.accountUuid // "" | tostring' "$(claude_state_file)" 2>/dev/null)
+        [[ "$account_uuid" =~ ^[A-Za-z0-9._-]+$ ]] || account_uuid=""
+    fi
+    profile_uuid_v profile_uuid
+    [ -n "$account_uuid" ] || account_uuid="$profile_uuid"
+    # Signed in as someone else since the cache was written: not our numbers.
+    cache_owner="$profile_uuid"
+    [[ "$usage_cached" =~ \"account_uuid\":[[:space:]]*\"([^\"]+)\" ]] && cache_owner="${BASH_REMATCH[1]}"
+    if [ -n "$account_uuid" ] && [ -n "$cache_owner" ] && [ "$cache_owner" != "$account_uuid" ]; then
+        debug_log "quota: usage.cache belongs to another account, ignoring it"
+        usage_cached=""
+    fi
+
+    usage_data=""
+    [ -n "$usage_cached" ] && usage_data=$(merge_stdin_rate_limits "$usage_cached" \
+        "$rl_five_pct" "$rl_five_reset" "$rl_seven_pct" "$rl_seven_reset" "$stdin_news" "$NOW")
+    # no cache yet, or one that does not parse
+    if [ -z "$usage_data" ] && [ -n "$rl_five_pct$rl_seven_pct" ]; then
+        usage_data=$(merge_stdin_rate_limits '{}' \
+            "$rl_five_pct" "$rl_five_reset" "$rl_seven_pct" "$rl_seven_reset" "$stdin_news" "$NOW")
+    fi
+
+    if [ "$test_mode" != true ]; then
+        if [ "$stdin_news" = 1 ] && [ -n "$usage_data" ]; then
+            # Tell every other session, and ccpace, what this one just heard.
+            [ -n "$account_uuid" ] && [[ "$usage_data" != *'"account_uuid"'* ]] \
+                && usage_data="${usage_data%\}},\"account_uuid\":\"$account_uuid\"}"
+            ensure_parent_dir "$cache_file"
+            write_file "$cache_file" "$usage_data"
+            log_stdin_snapshot "$session_id" "$rl_five_pct" "$rl_five_reset" "$rl_seven_pct" "$rl_seven_reset"
         fi
-        ttl=$(get_usage_fetch_ttl "$five_int" "$stdin_rate_limits")
-        # Claude Code hands 5h/7d on stdin every render (merged below), so
-        # the API is only asked for what stdin lacks — the model-scoped
-        # weekly limit and extra usage — which move at the week's pace,
-        # not the sitting's: no need for the 30 s hot-window cadence.
-        [ "$age" -ge "$ttl" ] && should_fetch=true
+        mark_stdin_seen "$session_id" "$api_duration_ms"
+        sync_last=0
+        [ -f "$CLAUDE_ACCOUNT_DIR/sync.stamp" ] && read -r sync_last <"$CLAUDE_ACCOUNT_DIR/sync.stamp" 2>/dev/null
+        case "$sync_last" in '' | *[!0-9]*) sync_last=0 ;; esac
+        # STATUSLINE_NO_SYNC: render only, leave no background pass behind (tests)
+        if [ -z "${STATUSLINE_NO_SYNC:-}" ] && [ $(( NOW - sync_last )) -ge "$SYNC_SECS" ]; then
+            (sync_claude_state "$session_id" "$login_uuid" "$account_sub" "$account_tier" "$usage_data" >/dev/null 2>&1 &)
+        fi
     fi
 
-    # Respect the escalating error cooldown
-    if [ "$should_fetch" = true ] && [ "$(fetch_error_remaining "$err_file")" -gt 0 ] 2>/dev/null; then
-        should_fetch=false
-    fi
-
-    # STATUSLINE_NO_FETCH: render purely from cache/stdin, never spawn a
-    # network fetch. The test harness exports it so integration tests don't
-    # fire real API calls (or race teardown with a background fetch).
-    [ -n "${STATUSLINE_NO_FETCH:-}" ] && should_fetch=false
-
-    if [ "$should_fetch" = true ]; then
-        reap_stale_lock "$lock_file" 15
-        [ ! -f "$lock_file" ] && (fetch_usage_for_session "$session_id" "${stdin_rate_limits:-0}" >/dev/null 2>&1 &)
-    fi
-
-    if [ -f "$cache_file" ]; then
-        usage_data=$(cat "$cache_file" 2>/dev/null)
-
-        # Prefer the CLI's fresh stdin rate_limits over the cached 5h/7d.
-        # Claude Code passes current-plan, current-window numbers on every
-        # render, so overlaying them self-heals plan upgrades, window resets,
-        # and a frozen/stale cache. extra_usage and model breakdowns (which
-        # stdin does not carry) still come from the cache.
-        if [ -n "$rl_five_pct" ] || [ -n "$rl_seven_pct" ]; then
-            merged=$(merge_stdin_rate_limits "$usage_data" "$rl_five_pct" "$rl_five_reset" "$rl_seven_pct" "$rl_seven_reset")
-            [ -n "$merged" ] && usage_data="$merged"
-            [ -n "$rl_five_pct" ] && five_int=$(printf '%.0f' "$rl_five_pct" 2>/dev/null || echo "$five_int")
-            [ -n "$rl_seven_pct" ] && seven_int_cache=$(printf '%.0f' "$rl_seven_pct" 2>/dev/null || echo "$seven_int_cache")
-            [ "$test_mode" = true ] || log_stdin_snapshot "${stdin_session_id:-}" "$rl_five_pct" "$rl_five_reset" "$rl_seven_pct" "$rl_seven_reset"
+    five_int=0 seven_int_cache=0 extra_util_pct=0 five_reset="" seven_reset="" five_at=0 seven_at=0 detail_at=0 notice_usage=""
+    if [ -n "$usage_data" ]; then
+        eval "$(printf '%s' "$usage_data" | jq -r '
+            def at: if type == "number" then floor else 0 end;
+            @sh "five_int=\(.five_hour.utilization // 0 | round | tostring)",
+            @sh "seven_int_cache=\(.seven_day.utilization // 0 | round | tostring)",
+            @sh "five_reset=\(.five_hour.resets_at // "" | tostring)",
+            @sh "seven_reset=\(.seven_day.resets_at // "" | tostring)",
+            @sh "extra_util_pct=\(.extra_usage.utilization // 0 | round | tostring)",
+            @sh "five_at=\(.five_at // .fetched_at | at | tostring)",
+            @sh "seven_at=\(.seven_at // .fetched_at | at | tostring)",
+            @sh "detail_at=\(.detail_at // .fetched_at | at | tostring)"
+        ' 2>/dev/null)"
+        notice_usage="$usage_data"
+        if { [ "$five_at" -gt 0 ] && [ $(( NOW - five_at )) -gt "$NOTICE_MAX_AGE_SECS" ]; } \
+            || { [ "$detail_at" -gt 0 ] && [ $(( NOW - detail_at )) -gt "$NOTICE_MAX_AGE_SECS" ]; }; then
+            notice_usage=$(advisable_usage "$usage_data")
         fi
 
-        quota_display=$(build_usage_display "$usage_data" "$user_tier" "$quota_state_file")
+        age_mark_v five_age "$five_at"
+        age_mark_v seven_age "$seven_at"
+        age_mark_v detail_age "$detail_at"
+        quota_display=$(build_usage_display "$usage_data" "$user_tier" "$quota_state_file" "$five_age" "$seven_age")
         [ -n "$quota_display" ] && quota_component="$quota_display"
 
         # Model-scoped weekly quota hugs the model+context block (it's a
         # property of the model this session runs, not of the 5h/7d cluster).
         scoped_display=$(build_scoped_quota_display "$usage_data" "${model_id:-$model_display}" "$flash_state_file")
-        [ -n "$scoped_display" ] && model_component="${model_component} ${scoped_display}"
+        [ -n "$scoped_display" ] && scoped_display="${scoped_display}${detail_age:+$DIM$detail_age$RESET}"
+        assemble_model_component
 
-        if [ -n "$quota_component" ]; then
-            if [ -f "$lock_file" ]; then
-                quota_component="${quota_component}${DIM}~${RESET}"
-            elif [ -f "$err_file" ]; then
-                quota_component="${quota_component}${DIM_RED}$(fetch_error_badge "$err_file")${RESET}"
-            fi
-        fi
-
-        extra_usage_enabled=$(echo "$usage_data" | jq -r '.extra_usage.is_enabled // false' 2>/dev/null || echo false)
-        prepaid_data=""
-        if [ "$extra_usage_enabled" = "true" ]; then
-            org_uuid=$(get_cached_org_uuid)
-            prepaid_cache="$CLAUDE_ACCOUNT_DIR/prepaid_credits.cache"
-            prepaid_lock="$CLAUDE_ACCOUNT_DIR/prepaid_credits.lock"
-            prepaid_err="$CLAUDE_ACCOUNT_DIR/prepaid_credits.err"
-            should_fetch_prepaid=false
-
-            if [ -n "$org_uuid" ]; then
-                if [ ! -f "$prepaid_cache" ]; then
-                    should_fetch_prepaid=true
-                else
-                    prepaid_fetched_at=$(jq -r '.fetched_at // 0' "$prepaid_cache" 2>/dev/null || echo 0)
-                    prepaid_age=$(($(date +%s) - prepaid_fetched_at))
-                    [ "$prepaid_age" -ge 300 ] && should_fetch_prepaid=true
-                fi
-
-                if [ "$should_fetch_prepaid" = true ] && [ "$(fetch_error_remaining "$prepaid_err")" -gt 0 ] 2>/dev/null; then
-                    should_fetch_prepaid=false
-                fi
-                [ -n "${STATUSLINE_NO_FETCH:-}" ] && should_fetch_prepaid=false
-
-                if [ "$should_fetch_prepaid" = true ]; then
-                    reap_stale_lock "$prepaid_lock" 30
-                    [ ! -f "$prepaid_lock" ] && (fetch_prepaid_balance "$org_uuid" >/dev/null 2>&1 &)
-                fi
-
-                [ -f "$prepaid_cache" ] && prepaid_data=$(cat "$prepaid_cache" 2>/dev/null)
-            fi
-        fi
-
-        extra_display=$(build_extra_usage_display "$usage_data" "$prepaid_data")
-        if [ -n "$extra_display" ]; then
-            if [ -f "$prepaid_lock" ]; then
-                extra_display="${extra_display}${DIM}~${RESET}"
-            elif [ -f "$prepaid_err" ]; then
-                extra_display="${extra_display}${DIM_RED}$(fetch_error_badge "$prepaid_err")${RESET}"
-            fi
-            extra_component="$extra_display"
-        fi
-    elif [ -n "$rl_five_pct" ] || [ -n "$rl_seven_pct" ]; then
-        [ "$test_mode" = true ] || log_stdin_snapshot "${stdin_session_id:-}" "$rl_five_pct" "$rl_five_reset" "$rl_seven_pct" "$rl_seven_reset"
-        stdin_usage=$(jq -n \
-            --argjson fp "${rl_five_pct:-null}" \
-            --arg fr "${rl_five_reset}" \
-            --argjson sp "${rl_seven_pct:-null}" \
-            --arg sr "${rl_seven_reset}" \
-            '{five_hour:{utilization:$fp,resets_at:(if $fr == "" then null else $fr end)},
-              seven_day:{utilization:$sp,resets_at:(if $sr == "" then null else $sr end)}}')
-        quota_display=$(build_usage_display "$stdin_usage" "$user_tier" "$quota_state_file")
-        [ -n "$quota_display" ] && quota_component="$quota_display"
-        five_int=$(printf '%.0f' "${rl_five_pct:-0}" 2>/dev/null || echo 0)
-        seven_int_cache=$(printf '%.0f' "${rl_seven_pct:-0}" 2>/dev/null || echo 0)
-        # No cache yet, but stdin still carries the windows — enough for the
-        # advisor's projections.
-        usage_data="$stdin_usage"
-    fi
-
-    extra_util_pct=0
-    if [ -n "$usage_data" ]; then
-        extra_util_pct=$(echo "$usage_data" | jq -r '.extra_usage.utilization // 0' 2>/dev/null)
-        extra_util_pct=$(printf '%.0f' "$extra_util_pct" 2>/dev/null || echo 0)
+        extra_display=$(build_extra_usage_display "$usage_data")
+        [ -n "$extra_display" ] && extra_component="${extra_display}${detail_age:+$DIM$detail_age$RESET}"
     fi
 
     five_reset_secs=""
     seven_reset_secs=""
-    [ -n "$rl_five_reset" ] && five_reset_secs=$(get_reset_seconds "$rl_five_reset")
-    [ -n "$rl_seven_reset" ] && seven_reset_secs=$(get_reset_seconds "$rl_seven_reset")
+    [ -n "$five_reset" ] && five_reset_secs=$(get_reset_seconds "$five_reset")
+    [ -n "$seven_reset" ] && seven_reset_secs=$(get_reset_seconds "$seven_reset")
 
     if ! should_show_extra "$extra_display_mode" "$five_int" "$seven_int_cache" "$extra_util_pct" "$five_reset_secs" "$seven_reset_secs"; then
         extra_component=""
@@ -5797,90 +5930,237 @@ if [ -z "$user_component" ] && [ -n "$ACCOUNT_TAG" ]; then
     user_component=$(build_user_info "")
 fi
 
-right_parts=""
 IFS=',' read -ra order_array <<<"$stat_order"
-for item in "${order_array[@]}"; do
-    case "$item" in
-    "model") add_component "$model_component" ;;
-    "activity") add_component "$activity_component" ;;
-    "time") add_component "$time_component" ;;
-    "cost") add_component "$cost_component" ;;
-    "context") add_component "$context_component" ;;
-    "user") add_component "$user_component" ;;
-    "quota") add_component "$quota_component" ;;
-    "extra") add_component "$extra_component" ;;
-    esac
-done
+# right_parts from the components in --order. A function because the width
+# ladder below re-runs it after each drop.
+assemble_right_parts() {
+    local item
+    right_parts=""
+    for item in "${order_array[@]}"; do
+        case "$item" in
+        "model") add_component "$model_component" ;;
+        "activity") add_component "$activity_component" ;;
+        "time") add_component "$time_component" ;;
+        "cost") add_component "$cost_component" ;;
+        "context") add_component "$context_component" ;;
+        "user") add_component "$user_component" ;;
+        "quota") add_component "$quota_component" ;;
+        "extra") add_component "$extra_component" ;;
+        esac
+    done
+}
 
 # Renders line 1 and records its actual width in line1_cols: the advisor row
 # right-aligns to THAT edge, not to term_width — when the width guess is
 # wrong (tput's flat 80 under a pipe) line 1 overflows its phantom edge, and
 # anchoring line 2 on the same phantom left it dangling mid-line.
 line1_cols=0
+line1_plain=""
 
 # Visible text of a rendered fragment: SGR color codes and OSC 8 hyperlink
-# wrappers stripped (both are zero-width on screen).
+# wrappers stripped (both are zero-width on screen). Pure bash: it measures
+# every row of every frame, and a sed per call was a dozen execs a render.
 plain_text() {
-    printf '%b' "$1" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\x1b]8;;[^\x07\x1b]*\(\x07\|\x1b\\\)//g'
+    local s out="" rest
+    local osc_re=$'^\\]8;;[^\a\e]*(\a|\e\\\\)'
+    printf -v s '%b' "$1"
+    while [[ "$s" == *$'\e'* ]]; do
+        out+="${s%%$'\e'*}"
+        rest="${s#*$'\e'}"
+        if [[ "$rest" =~ ^\[[0-9\;]*m ]] || [[ "$rest" =~ $osc_re ]]; then
+            rest="${rest:${#BASH_REMATCH[0]}}"
+        else
+            out+=$'\e'
+        fi
+        s="$rest"
+    done
+    printf '%s' "$out$s"
 }
 
-# Line 1 must FIT: Claude Code truncates or wraps a row wider than the
-# terminal (COLUMNS is handed to the script for exactly this), and a wrapped
-# line 1 leaves every anchored row beneath the wrong edge. Degrade in value
-# order before overflowing: the trace URL text collapses to a short linked
-# chip (when even a 1-column gap would not fit the full URL), then the
-# path/stats gap goes to 1. LINE1_MARGIN is what the status area keeps for
-# itself beside COLUMNS.
-LINE1_MARGIN=5
-format_output() {
-    local path_part="${DIM}${display_path}${RESET}${git_info}${trace_info}${deadman_info}"
-    local stats_part="${right_parts}"
+# A rendered fragment with its change-flash tokens taken out: every flash
+# (delta_flash_part, the 5h/7d bump, the cost delta) is a reverse-video run,
+# and nothing else on line 1 is.
+strip_flash_tokens() {
+    local s="$1" out=""
+    while [[ "$s" == *"$REVERSE"*"$NO_REVERSE"* ]]; do
+        out+="${s%%"$REVERSE"*}"
+        s="${s#*"$REVERSE"}"
+        s="${s#*"$NO_REVERSE"}"
+    done
+    printf '%s' "$out$s"
+}
 
-    local path_plain stats_plain
-    path_plain=$(plain_text "$path_part")
-    stats_plain=$(plain_text "$stats_part")
+# Display columns of plain (escape-free) text. `${#s}` counts characters,
+# and a CJK or emoji character in a path, branch or account name takes two
+# columns: line 1 measured 79 at a 74 budget. Counted two: the East Asian
+# Wide/Fullwidth blocks, the emoji planes and the few emoji below U+2E80 that
+# terminals draw wide (TEXT_WIDE_BMP); none: combining marks and zero-width
+# spaces/joiners; one: the rest, and every glyph this script draws. Where a
+# terminal may go either way the count errs wide, so line 1 can come out a
+# column short, never long. Pure bash, and only non-ASCII characters are
+# looked at. Bash 3.2's printf yields a lead byte rather than a code point,
+# so there everything counts one, as it did before.
+TEXT_WIDE_BMP=" 231A 231B 2329 232A 23E9 23EA 23EB 23EC 23F0 23F3 25FD 25FE 2614 2615 2648 2649 264A 264B 264C 264D 264E 264F 2650 2651 2652 2653 267F 2693 26A1 26AA 26AB 26BD 26BE 26C4 26C5 26CE 26D4 26EA 26F2 26F3 26F5 26FA 26FD 2705 270A 270B 2728 274C 274E 2753 2754 2755 2757 2795 2796 2797 27B0 27BF 2B1B 2B1C 2B50 2B55 "
+text_cols_v() { # text_cols_v <var> <plain text>
+    local s="$2" na n cp hx i=0
+    n=${#s}
+    na="${s//[[:ascii:]]/}"
+    na="${na//[█░▁▂▃▄▅▆▇▓▮▯▰▱≡✕×…·—→○●☠━┅]/}"   # this script's own glyphs: one column
+    while [ "$i" -lt "${#na}" ]; do
+        printf -v cp '%d' "'${na:i:1}" 2>/dev/null || cp=0
+        if (( cp >= 0x2E80 )); then
+            if (( cp <= 0xA4CF || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF)
+                  || (cp >= 0xFE10 && cp <= 0xFE19) || (cp >= 0xFE30 && cp <= 0xFE6F)
+                  || (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6)
+                  || (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD) )); then
+                n=$((n + 1))
+            fi
+        elif (( cp >= 0x1100 && cp <= 0x115F )); then
+            n=$((n + 1))
+        elif (( (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x200B && cp <= 0x200F) )); then
+            n=$((n - 1))
+        elif (( cp >= 0x231A )); then
+            printf -v hx '%X' "$cp"
+            [[ "$TEXT_WIDE_BMP" == *" $hx "* ]] && n=$((n + 1))
+        fi
+        i=$((i + 1))
+    done
+    printf -v "$1" '%s' "$n"
+}
 
-    if [ -n "$trace_info_short" ] && [ "$trace_info_short" != "$trace_info" ] \
-        && [ $((${#path_plain} + ${#stats_plain} + 1 + LINE1_MARGIN)) -gt "$term_width" ] 2>/dev/null; then
-        path_part="${DIM}${display_path}${RESET}${git_info}${trace_info_short}${deadman_info}"
-        path_plain=$(plain_text "$path_part")
-        debug_log "LINE1: trace chip collapsed to fit ${term_width} cols"
+# The longest head of plain text that fits <cols> display columns.
+cut_cols_v() { # cut_cols_v <var> <plain text> <cols>
+    local s="$2" max="$3" lo=0 hi mid w
+    text_cols_v w "$s"
+    if [ "$w" -gt "$max" ]; then
+        hi=${#s}
+        while [ "$lo" -lt "$hi" ]; do
+            mid=$(( (lo + hi + 1) / 2 ))
+            text_cols_v w "${s:0:mid}"
+            if [ "$w" -le "$max" ]; then lo=$mid; else hi=$((mid - 1)); fi
+        done
+        s="${s:0:lo}"
     fi
+    printf -v "$1" '%s' "$s"
+}
 
+# Line 1 must FIT in COLUMNS - LINE1_MARGIN: Claude Code cuts a wider row
+# with an ellipsis, from the right — where the quota badges live — and every
+# row anchored beneath it lands on the wrong edge. So line 1 gives things up
+# in VALUE order, never position order (--order says where a chip sits, not
+# whether it survives), one step at a time and only while it is still too
+# wide:
+#   trace-url  the trace URL collapses to a [cctrace] OSC 8 link
+#   activity   +A/-D — the session's line count, a curiosity
+#   tag        the window tag ([200k])
+#   tier       MAX/PRO inside the account chip: [MAX|@tag] -> [@tag]
+#   flash      the reverse-video +N/-N change tokens
+#   trace      the trace chip itself
+#   path       the path block (path, branch, deadman chip) is cut to the room
+#              left, ending in …; under LINE1_PATH_MIN_COLS it goes
+#   time cost user   what is left that is not a reading: API time, session
+#              cost, the account chip
+# Never dropped: the model and its context bar, fb, 5h, 7d — nor the cache
+# badge, the effort tag, or extra usage, which are pressure. When those
+# alone overflow (under ~50 columns), the frame overflows: cutting a quota
+# badge in half is worse than Claude Code's ellipsis.
+LINE1_MARGIN=4
+LINE1_PATH_MIN_COLS=6
+format_output() {
+    local budget=$((term_width - LINE1_MARGIN))
+    local trace="$trace_info" fit_path=0 no_flash=0 dropped="" step
+    local path_full="" path_part path_plain stats_part="" stats_plain room width prev_width=-1 pw sw
+    for step in "" trace-url activity tag tier flash trace path time cost user; do
+        case "$step" in
+        trace-url) [ -n "$trace_info_short" ] && [ "$trace_info_short" != "$trace" ] || continue
+                   trace="$trace_info_short" ;;
+        activity) [ -n "$activity_component" ] || continue; activity_component="" ;;
+        tag) [ -n "$model_tag" ] || continue; model_tag=""; assemble_model_component ;;
+        tier) [ -n "$user_tier" ] && [ -n "$user_component" ] || continue
+              user_component=$(build_user_info "") ;;
+        flash) [[ "$stats_part$path_full" == *"$REVERSE"* ]] || continue; no_flash=1 ;;
+        trace) [ -n "$trace" ] || continue; trace="" ;;
+        path) fit_path=1 ;;
+        time) [ -n "$time_component" ] || continue; time_component="" ;;
+        cost) [ -n "$cost_component" ] || continue; cost_component="" ;;
+        user) [ -n "$user_component" ] || continue; user_component="" ;;
+        esac
+        assemble_right_parts
+        stats_part="$right_parts"
+        path_full="${DIM}${display_path}${RESET}${git_info}${trace}${deadman_info}"
+        if [ "$no_flash" = 1 ]; then
+            stats_part=$(strip_flash_tokens "$stats_part")
+            path_full=$(strip_flash_tokens "$path_full")
+        fi
+        stats_plain=$(plain_text "$stats_part")
+        path_part="$path_full"
+        path_plain=$(plain_text "$path_full")
+        text_cols_v sw "$stats_plain"
+        text_cols_v pw "$path_plain"
+        if [ "$fit_path" = 1 ]; then
+            room=$((budget - sw - 1))
+            if [ "$pw" -gt "$room" ]; then
+                if [ "$room" -ge "$LINE1_PATH_MIN_COLS" ]; then
+                    cut_cols_v path_plain "$path_plain" $((room - 1))
+                    path_plain+="…"
+                    path_part="${DIM}${path_plain}${RESET}"
+                    text_cols_v pw "$path_plain"
+                else
+                    path_plain="" path_part="" pw=0
+                fi
+            fi
+        fi
+        width=$(( pw + sw ))
+        [ -n "$path_plain" ] && [ -n "$stats_plain" ] && width=$((width + 1))
+        # a step that changed nothing on screen is not reported as taken
+        [ -n "$step" ] && [ "$width" -lt "$prev_width" ] && dropped+="${dropped:+,}$step"
+        prev_width="$width"
+        [ "$width" -le "$budget" ] && break
+    done
+    line1_plain="$path_plain $stats_plain"
+    line1_stats_plain="$stats_plain"
+    debug_log "LINE1: ${width} of ${budget} cols${dropped:+, dropped $dropped}"
+
+    local padding
+    if [ -z "$path_plain" ] || [ -z "$stats_plain" ]; then
+        # one side only: no gap to pad, and leading spaces would not survive
+        # Claude Code's per-row trim anyway
+        line1_cols="$width"
+        printf "%b\n" "$path_part$stats_part"
+        return 0
+    fi
     case "$alignment" in
-    "left-right")
-        local padding=$((term_width - ${#path_plain} - ${#stats_plain} - LINE1_MARGIN))
-        [ $padding -lt 1 ] && padding=1
-        line1_cols=$((${#path_plain} + padding + ${#stats_plain}))
-        printf "%b%*s%b\n" "$path_part" $padding "" "$stats_part"
-        ;;
     "right-left")
-        local padding=$((term_width - ${#path_plain} - ${#stats_plain} - LINE1_MARGIN))
+        padding=$((budget - width + 1))
         [ $padding -lt 1 ] && padding=1
-        line1_cols=$((${#stats_plain} + padding + ${#path_plain}))
+        line1_cols=$((sw + padding + pw))
         printf "%b%*s%b\n" "$stats_part" $padding "" "$path_part"
         ;;
     "center")
-        local total_len=$((${#path_plain} + ${#stats_plain}))
-        if [ $total_len -lt $((term_width - 10)) ]; then
-            local left_padding=$(((term_width - ${#path_plain}) / 2))
-            local right_padding=$((term_width - left_padding - ${#path_plain} - ${#stats_plain}))
-            [ $right_padding -lt 2 ] && right_padding=2
-            line1_cols=$((left_padding + ${#path_plain} + right_padding + ${#stats_plain}))
+        if [ "$width" -lt $((budget - 10)) ]; then
+            # the path centred, unless the stats would then run past the
+            # budget: the padding comes out of the left, never adds width
+            local left_padding=$(((budget - pw) / 2))
+            local right_padding=$((budget - left_padding - pw - sw))
+            if [ $right_padding -lt 2 ]; then
+                right_padding=2
+                left_padding=$((budget - pw - sw - right_padding))
+            fi
+            line1_cols=$((left_padding + pw + right_padding + sw))
             # leading pad survives Claude Code's per-row trim only behind a
             # zero-width code (see print_row_block)
             printf "%b%*s%b%*s%b\n" "$RESET" $left_padding "" "$path_part" $right_padding "" "$stats_part"
         else
-            local padding=$((term_width - ${#path_plain} - ${#stats_plain} - LINE1_MARGIN))
+            padding=$((budget - width + 1))
             [ $padding -lt 1 ] && padding=1
-            line1_cols=$((${#path_plain} + padding + ${#stats_plain}))
+            line1_cols=$((pw + padding + sw))
             printf "%b%*s%b\n" "$path_part" $padding "" "$stats_part"
         fi
         ;;
     *)
-        local padding=$((term_width - ${#path_plain} - ${#stats_plain} - LINE1_MARGIN))
+        padding=$((budget - width + 1))
         [ $padding -lt 1 ] && padding=1
-        line1_cols=$((${#path_plain} + padding + ${#stats_plain}))
+        line1_cols=$((pw + padding + sw))
         printf "%b%*s%b\n" "$path_part" $padding "" "$stats_part"
         ;;
     esac
@@ -5989,24 +6269,31 @@ print_row_block() {
 # rendered, not a re-derivation of the badges' own gates.
 week_row=""
 if [ "$week_display_mode" != "off" ] && [ -n "${usage_data:-}" ]; then
-    line1_plain=$(plain_text "$right_parts")
     five_reset_mode="show" seven_reset_mode="show"
-    [[ "$line1_plain" =~ 5h\[[0-9]+%@ ]] && five_reset_mode="hide"
-    [[ "$line1_plain" =~ 7d\[[0-9]+%@ ]] && seven_reset_mode="hide"
+    [[ "$line1_stats_plain" =~ 5h\[[0-9]+%@ ]] && five_reset_mode="hide"
+    [[ "$line1_stats_plain" =~ 7d\[[0-9]+%@ ]] && seven_reset_mode="hide"
     week_row=$(build_week_row "$usage_data" "$week_display_mode" "$five_reset_mode" "$seven_reset_mode")
     queue_row "$week_row" "WEEK"
 fi
 
-# The notice engine speaks under pressure or opportunity in auto mode; when
-# the week row is showing, the calm budget voice joins it — the strips and
-# the numbers derived from them are one unit. Collected once: the pin (row 2)
-# and the flash (row 3) are two views of the same records.
+# The default frame is line 1. A second row has to earn its height: in auto
+# the notice engine speaks only in the `!` voice — a wall between here and a
+# reset — and only with a fact line 1 does not already show (`5h caps
+# ~05:18`, `7d dry ~Tue 22:00`, not a `5h capped · back ~04:00` beside
+# `5h[cap@04:00]`). The `+` opportunity and `-` budget voices are
+# --advisor always. When the week row is showing (--week auto|always) the
+# calm budget joins it as before — the strips and the numbers derived from
+# them are one unit. Collected once: the pin (row 2) and the flash (row 3)
+# are two views of the same records.
 advisor_line=""
 notice_flash=""
 if [ "$advisor_display_mode" != "off" ] && [ -n "${usage_data:-}" ]; then
     advisor_mode_now="$advisor_display_mode"
-    [ "$advisor_mode_now" = "auto" ] && [ -n "$week_row" ] && advisor_mode_now="always"
-    notice_records=$(notice_collect "$usage_data" "$advisor_mode_now" "${model_id:-$model_display}")
+    if [ "$advisor_mode_now" = "auto" ]; then
+        if [ -n "$week_row" ]; then advisor_mode_now="always"; else advisor_mode_now="pressure"; fi
+    fi
+    notice_records=$(notice_collect "${notice_usage:-$usage_data}" "$advisor_mode_now" "${model_id:-$model_display}")
+    [ "$advisor_mode_now" = "pressure" ] && notice_records=$(notice_new_facts "$notice_records" "$line1_plain")
     advisor_line=$(notice_pin_line "$notice_records")
     [ "$notice_display_mode" != "off" ] && notice_flash=$(notice_flash_line "$notice_records" \
         "$CLAUDE_CACHE_DIR/${stdin_session_id:-global}_notice_seen")
@@ -6043,6 +6330,11 @@ fi
 # Row 3: the long form of whatever just became true, and only while it is
 # new to this session (NOTICE_FLASH_SECS). It says the part that does not
 # fit beside the ledgers, then gets out of the way — the pin above stays.
+# A cache miss with a known cause is the long form of line 1's ≡!<size>; it
+# lasts as long as the badge holds the miss, and yields to a quota notice.
+if [ -z "$notice_flash" ] && [ -n "${cache_miss_long:-}" ] && [ "$notice_display_mode" != "off" ]; then
+    notice_flash=$(notice_render '!red' "$miss_size" "$cache_miss_long")
+fi
 if [ -n "$notice_flash" ]; then
     flash_anchor=$((line1_cols > 0 ? line1_cols : term_width - LINE1_MARGIN))
     [ "$flash_anchor" -gt "$term_width" ] 2>/dev/null && flash_anchor=$term_width
