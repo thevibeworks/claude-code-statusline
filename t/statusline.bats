@@ -5737,7 +5737,8 @@ _l1_content() { printf '%s\n' "$1" | sed -n 1p | sed "s/\x1b\[[0-9;]*m//g" | sed
         | DEBUG_LOG="$log" COLUMNS=77 setsid -w bash "$SCRIPT_DIR/statusline.sh" --debug >/dev/null 2>&1
     [ -f "$log" ]
     [ "$(grep -c 'RAW STDIN\|RESPONSE BODY' "$log")" -eq 0 ]
-    [ "$(grep -c 'fixture session\|/work/\|/nonexistent/' "$log")" -eq 0 ]
+    # SCRIPT_DIR is ours, and GitHub checks out under /home/runner/work/
+    [ "$(grep -v ' SCRIPT_DIR=' "$log" | grep -c 'fixture session\|/work/\|/nonexistent/')" -eq 0 ]
     stdin=$(sed -n 's/^.*DEBUG: STDIN: //p' "$log")
     [ "$(echo "$stdin" | jq -r .session_name)" = "<redacted>" ]
     [ "$(echo "$stdin" | jq -r .cwd)" = "<redacted>" ]
