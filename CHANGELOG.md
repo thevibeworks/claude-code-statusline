@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Installing over a symlink keeps the symlink.** With `statusline.sh` or
+`settings.json` linked into a dotfiles repo or a shared directory, `install.sh`
+replaced the link with a private copy, and the shared file stayed on the old
+version. It now writes where the link points.
+
 ## v0.42.0 — 2026-12-24 — the best request is the one we never make
 
 **The statusline makes no network request any more, and uses no token.** It

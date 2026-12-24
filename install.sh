@@ -30,18 +30,37 @@ die() { warn "$@"; exit 1; }
 command -v jq >/dev/null 2>&1 || die "jq is required: brew install jq / apt install jq"
 [ -n "$SRC" ] || command -v curl >/dev/null 2>&1 || die "curl is required"
 
+# Dotfile managers and shared config dirs symlink these files. A rename over the
+# link would leave a private copy here and the shared file on its old version,
+# so write where the link points. (No `readlink -f`: older macOS lacks it.)
+real_path() { # real_path <file>
+    local p="$1" link hops=0
+    while [ -L "$p" ]; do
+        hops=$((hops + 1))
+        [ "$hops" -le 40 ] || die "symlink loop: $1"
+        link=$(readlink "$p")
+        case "$link" in
+        /*) p="$link" ;;
+        *) p="$(dirname "$p")/$link" ;;
+        esac
+    done
+    printf '%s' "$p"
+}
+
 # One file lands at a time and it lands whole: the statusline runs on every
 # render, and a half-written script is a broken prompt for whoever is mid-
 # session. Write beside the target, then rename — atomic inside one dir.
 fetch() { # fetch <repo-relative-path> <dest>
-    local tmp="$2.tmp.$$"
+    local dest tmp
+    dest=$(real_path "$2") || exit 1
+    tmp="$dest.tmp.$$"
     if [ -n "$SRC" ]; then
         [ -f "$SRC/$1" ] || die "not in $SRC: $1"
         cp -f "$SRC/$1" "$tmp"
     else
         curl -fsSL "${RAW}/$1" -o "$tmp"
     fi
-    mv -f "$tmp" "$2"
+    mv -f "$tmp" "$dest"
 }
 
 mkdir -p "$CONFIG_DIR"
@@ -142,12 +161,13 @@ else
     else
         info "Adding statusLine to $SETTINGS"
     fi
-    tmp="${SETTINGS}.tmp.$$"
+    target=$(real_path "$SETTINGS") || exit 1
+    tmp="${target}.tmp.$$"
     jq --arg cmd "$STATUSLINE_CMD" \
        '.statusLine = ((.statusLine // {})
           | .type = "command" | .command = $cmd | .padding = (.padding // 0))' \
        "$SETTINGS" > "$tmp" || die "could not update $SETTINGS (invalid JSON?)"
-    mv -f "$tmp" "$SETTINGS"
+    mv -f "$tmp" "$target"
     info "  statusLine.command = $STATUSLINE_CMD"
 fi
 
