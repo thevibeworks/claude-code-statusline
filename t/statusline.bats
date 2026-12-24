@@ -3845,11 +3845,13 @@ JSON
     # `TZ=UTC _fmt_epoch` was how stdin rows got their resets_at; bash 4.2's
     # strftime ignores a TZ set for one command and wrote them 8 h off.
     local e
-    for e in 0 -1 951782400 951868799 1709164800 1796713200 1800000000 4102444799 253402300799; do
+    for e in 0 -1 951782400 951868799 1709164800 1796713200 1800000000 4102444799; do
         [ "$(TZ=America/Los_Angeles _iso_utc "$e")" = "$(command date -u -d "@$e" '+%Y-%m-%dT%H:%M:%SZ')" ]
     done
     [ -z "$(_iso_utc "")" ]
     [ -z "$(_iso_utc 12x)" ]
+    # the last second there is a name for; uutils date (Ubuntu 26.04) refuses it
+    [ "$(_iso_utc 253402300799)" = 9999-12-31T23:59:59Z ]
 }
 
 @test "portability: bash-4 syntax stays behind a fallback (macOS /bin/bash is 3.2)" {
