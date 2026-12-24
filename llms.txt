@@ -9,7 +9,7 @@
 > (`--advisor always`) and a week row (`--week auto|always`: this 5h
 > window as five hour cells, the 7d period as its 5h windows with the
 > future folded to a counted `...▯(✕28)` tail). A `report` subcommand
-> ledgers what each closed window expired unused. 528 bats tests, deps are
+> ledgers what each closed window expired unused. 530 bats tests, deps are
 > bash 3.2+ and jq. It makes no network request: no daemon, no telemetry.
 
 Key facts for agents:
@@ -45,7 +45,7 @@ Key facts for agents:
 - [install.sh](https://github.com/thevibeworks/claude-code-statusline/blob/main/install.sh): installer (curl | bash, or STATUSLINE_SRC=<checkout>)
 - [Makefile](https://github.com/thevibeworks/claude-code-statusline/blob/main/Makefile): install / status / diff / uninstall / check
 - [t/statusline.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/statusline.bats): 509 statusline tests
-- [t/install.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/install.bats): 19 installer tests
+- [t/install.bats](https://github.com/thevibeworks/claude-code-statusline/blob/main/t/install.bats): 21 installer tests
 
 ## Optional
 

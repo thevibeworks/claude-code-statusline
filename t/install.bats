@@ -221,6 +221,35 @@ JSON
     [ ! -e "$CLAUDE_CONFIG_DIR/skills/usage-insight" ]
 }
 
+# --- symlinked installs ---
+
+@test "install: a symlinked statusline and settings are updated where they live" {
+    # one ~/.claude-shared behind several config dirs: replacing the link left
+    # every other one on the old version
+    shared="$TEST_HOME/.claude-shared"; mkdir -p "$shared/deep"
+    echo old > "$shared/statusline.sh"
+    echo '{"model":"opus"}' > "$shared/deep/settings.json"
+    ln -s ../.claude-shared/statusline.sh "$CLAUDE_CONFIG_DIR/statusline.sh"
+    ln -s deep/settings.json "$shared/settings.json"                       # two hops,
+    ln -s "$shared/settings.json" "$CLAUDE_CONFIG_DIR/settings.json"       # one absolute
+    run_install
+    [ -L "$CLAUDE_CONFIG_DIR/statusline.sh" ]
+    [ -L "$CLAUDE_CONFIG_DIR/settings.json" ]
+    [ -L "$shared/settings.json" ]
+    cmp "$SCRIPT_DIR/statusline.sh" "$shared/statusline.sh"
+    [ -x "$shared/statusline.sh" ]
+    [ "$(jq -r .model "$shared/deep/settings.json")" = opus ]
+    [[ "$(jq -r .statusLine.command "$shared/deep/settings.json")" == *statusline.sh* ]]
+    [ -z "$(find "$TEST_HOME" -name '*.tmp.*')" ]
+}
+
+@test "install: a symlink loop is an error, not a hang" {
+    ln -s statusline.sh "$CLAUDE_CONFIG_DIR/statusline.sh"
+    run timeout 20 bash "$SCRIPT_DIR/install.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"symlink loop"* ]]
+}
+
 # --- local source (what `make install` runs) ---
 
 @test "install: STATUSLINE_SRC installs from a checkout, no network" {
